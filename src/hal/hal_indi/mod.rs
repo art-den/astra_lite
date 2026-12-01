@@ -185,7 +185,7 @@ impl IndiHalImpl {
                     self.process_indi_prop_change_event(&prop_change)?;
                 }
                 indi::Event::BlobStart(blob_start) => {
-                    let device_id = if *blob_start.elem_name == "CCD2" {
+                    let device_id = if *blob_start.prop_name == "CCD2" {
                         ccd2_id(&blob_start.device_name)
                     } else {
                         blob_start.device_name.to_string()
