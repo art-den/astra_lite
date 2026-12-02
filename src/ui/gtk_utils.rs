@@ -236,11 +236,6 @@ pub fn get_list_view_selected_row(tree: &gtk::TreeView) -> Option<i32> {
     }
 }
 
-pub fn is_combobox_empty<T: IsA<gtk::ComboBox>>(cb: &T) -> bool {
-    let Some(model) = cb.model() else { return true; };
-    model.iter_first().is_none()
-}
-
 pub fn combobox_items_count<T: IsA<gtk::ComboBox>>(cb: &T) -> usize {
     let model = cb.model().unwrap();
     get_model_row_count(&model)

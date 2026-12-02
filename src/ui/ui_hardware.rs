@@ -1,8 +1,7 @@
 use std::{
     rc::Rc,
-    cell::{RefCell, Cell},
+    cell::Cell,
     collections::HashMap,
-    borrow::Cow,
     io::{prelude::*, BufWriter},
     fs::File,
     sync::Arc,
@@ -12,7 +11,11 @@ use itertools::Itertools;
 use chrono::prelude::*;
 use macros::FromBuilder;
 use crate::{
-    core::{commands::Command, engine::Engine, events::Event}, guiding::{external_guider::ExtGuiderType, phd2}, hal::{DeviceType, HalImpl, HalState, events::HalEvent}, options::*,
+    api::ui_state::{
+        DRV_GROUP_AUXILIARY, DRV_GROUP_CCDS, DRV_GROUP_FILTER_WHEELS, DRV_GROUP_FOCUSERS,
+        DRV_GROUP_TELESCOPES, DriverGroupState, HardwarePanelState,
+    },
+    core::{commands::Command, engine::Engine, events::Event}, guiding::{external_guider::ExtGuiderType, phd2}, hal::{DeviceType, HalState, events::HalEvent}, options::*,
 };
 use ::indi::{self, sexagesimal_to_value, value_to_sexagesimal};
 use super::{gtk_utils::*, indi_panel_widget::*, module::*, ui_main::*};
@@ -45,12 +48,11 @@ pub fn init_ui(
     widgets.indi_ctrl.bx_devices_ctrl.add(indi_widget.widget());
 
     let obj = Rc::new(HardwareUi {
-        engine:       Arc::clone(engine),
-        indi_state:   RefCell::new(HalState::Disconnected),
-        aa_state:     RefCell::new(HalState::Disconnected),
-        is_remote:    Cell::new(false),
-        main_ui:      Rc::clone(main_ui),
-        window:       window.clone(),
+        engine:         Arc::clone(engine),
+        is_remote:      Cell::new(false),
+        in_widget_sync: Cell::new(false),
+        main_ui:        Rc::clone(main_ui),
+        window:         window.clone(),
         widgets,
         indi_widget,
     });
@@ -64,24 +66,6 @@ pub fn init_ui(
     obj.connect_indi_events();
 
     obj
-}
-
-impl HalState {
-    fn to_str(&self, short: bool) -> Cow<'_, str> {
-        match self {
-            HalState::Disconnected | HalState::ImplNotDefined =>
-                Cow::from("Disconnected"),
-            HalState::Connecting =>
-                Cow::from("Connecting..."),
-            HalState::Connected =>
-                Cow::from("Connected"),
-            HalState::Disconnecting =>
-                Cow::from("Disconnecting..."),
-            HalState::Error(text) =>
-                if short { Cow::from("Connection error") }
-                else { Cow::from(format!("Error: {}", text)) },
-        }
-    }
 }
 
 enum HardwareEvent {
@@ -169,10 +153,12 @@ struct HardwareUi {
     main_ui:      Rc<MainUi>,
     engine:       Arc<Engine>,
     window:       gtk::ApplicationWindow,
-    indi_state:   RefCell<HalState>,
-    aa_state:     RefCell<HalState>,
     indi_widget:  IndiPanelWidget,
     is_remote:    Cell<bool>,
+    // True while widgets are set programmatically from options (show_options
+    // runs under the options read guard: reentrant notify handlers must not
+    // take any engine locks there, see show_connection_options)
+    in_widget_sync: Cell<bool>,
 }
 
 impl Drop for HardwareUi {
@@ -303,6 +289,11 @@ impl UiModule for HardwareUi {
                 if f64::abs(self.widgets.telescope.spb_guid_foc_len.value() - focal_len) < 0.1 { return; }
                 self.widgets.telescope.spb_guid_foc_len.set_value(*focal_len);
             }
+            // Panel state derives from options (e.g. indi.remote), so re-apply
+            // after any patch applied by the command thread
+            Event::NeedRefreshOptionsView => {
+                self.correct_widgets_by_cur_state();
+            }
             _ => {},
         }
     }
@@ -313,14 +304,7 @@ impl UiModule for HardwareUi {
                 if let HalState::Error(err) = &state {
                     self.add_log_record(&Some(Utc::now()), "", err)
                 }
-                *self.indi_state.borrow_mut() = self.engine.hal.indi_impl().state().clone();
-
-                #[cfg(windows)] {
-                    *self.aa_state.borrow_mut() = self.engine.hal.ascom_alpaca_impl().state().clone();
-                }
-
                 self.correct_widgets_by_cur_state();
-                self.update_window_title();
             }
             _ => {}
         }
@@ -382,6 +366,14 @@ impl HardwareUi {
 
         self.widgets.indi_drv.chb_remote.connect_active_notify(
             clone!(@weak self as self_ => move |_| {
+                // Skip reentrant calls from show_connection_options: they run
+                // under the options read guard and would nest a read -> deadlock.
+                // The recompute here uses the still-stale options.indi.remote
+                // (the patch is applied asynchronously); the final flags arrive
+                // via Event::NeedRefreshOptionsView - a brief transient by design
+                if self_.in_widget_sync.get() {
+                    return;
+                }
                 self_.correct_widgets_by_cur_state();
             })
         );
@@ -585,7 +577,12 @@ impl HardwareUi {
     }
 
     fn show_connection_options(&self, options: &Options) {
+        // set_active fires active_notify synchronously while this runs under
+        // the caller's options read guard: mark it and let the handler skip
+        self.in_widget_sync.set(true);
         self.widgets.indi_drv.chb_remote.set_active(options.indi.remote);
+        self.in_widget_sync.set(false);
+
         self.widgets.indi_drv.e_remote_addr.set_text(&options.indi.address);
         self.widgets.aa_drv.e_addr.set_text(&options.ascom_alpaca.address);
     }
@@ -732,76 +729,65 @@ impl HardwareUi {
     }
 
     fn correct_widgets_by_cur_state(&self) {
-        let indi_state = self.indi_state.borrow();
+        // Snapshot options and drop the guard before any HAL/ext_guider query
+        // (lock order discipline, cf. engine.rs)
+        let (remote, dev_names) = {
+            let options = self.engine.options.read().unwrap();
+            (
+                options.indi.remote,
+                [
+                    options.indi.mount.clone(),
+                    options.indi.camera.clone(),
+                    options.indi.guid_cam.clone(),
+                    options.indi.focuser.clone(),
+                    options.indi.flt_wheel.clone(),
+                ],
+            )
+        };
+        let state = crate::api::ui_state::hardware_panel_state(&self.engine, remote);
+        self.apply_widgets_state(&state);
+        self.update_window_title(&state, &dev_names);
+    }
 
-        let conn_en = |hal_state: &HalState| matches!(hal_state, HalState::Disconnected|HalState::ImplNotDefined|HalState::Error(_));
-        let disconn_en = |hal_state: &HalState| matches!(hal_state, HalState::Connected);
-
-        let indi_connected = *indi_state == HalState::Connected;
-        let indi_disconnected = matches!(*indi_state, HalState::Disconnected|HalState::Error(_));
-        let phd2_working = self.engine.ext_guider.phd2_conn().is_working();
+    fn apply_widgets_state(&self, state: &HardwarePanelState) {
         enable_actions(&self.window, &[
-            ("conn_indi",    conn_en(&indi_state)),
-            ("disconn_indi", disconn_en(&indi_state)),
-            ("conn_phd2",    !phd2_working),
-            ("disconn_phd2", phd2_working),
+            ("conn_indi",         state.actions.conn_indi),
+            ("disconn_indi",      state.actions.disconn_indi),
+            ("conn_phd2",         state.actions.conn_phd2),
+            ("disconn_phd2",      state.actions.disconn_phd2),
+            ("enable_all_devs",   state.actions.enable_all_devs),
+            ("disable_all_devs",  state.actions.disable_all_devs),
+            ("save_devs_options", state.actions.save_devs_options),
+            ("load_devs_options", state.actions.load_devs_options),
         ]);
 
         #[cfg(windows)] {
-            let aa_state = self.aa_state.borrow();
             enable_actions(&self.window, &[
-                ("conn_aa",    conn_en(&aa_state)),
-                ("disconn_aa", disconn_en(&aa_state)),
+                ("conn_aa",    state.actions.conn_aa),
+                ("disconn_aa", state.actions.disconn_aa),
             ]);
         }
 
-        self.widgets.conn_stat.lbl_indi.set_label(&indi_state.to_str(false));
+        self.widgets.conn_stat.lbl_indi.set_label(&state.indi_conn_status_label);
+        self.widgets.indi_drv.btn_conn_indi.set_label(&state.indi.btn_conn_label);
+        self.widgets.indi_drv.btn_disconn_indi.set_label(&state.indi.btn_disconn_label);
 
-        let remote = self.widgets.indi_drv.chb_remote.is_active();
-
-        let (conn_cap, disconn_cap) = if remote {
-            ("Connect INDI", "Disconnect INDI")
-        } else {
-            ("Start INDI", "Stop INDI")
-        };
-
-        self.widgets.indi_drv.btn_conn_indi.set_label(conn_cap);
-        self.widgets.indi_drv.btn_disconn_indi.set_label(disconn_cap);
-
-        let mnt_sensitive = !remote && indi_disconnected && !is_combobox_empty(&self.widgets.indi_drv.cb_mount_drivers);
-        let cam_sensitive = !remote && indi_disconnected && !is_combobox_empty(&self.widgets.indi_drv.cb_camera_drivers);
-        let guid_cam_sensitive = !remote && indi_disconnected && !is_combobox_empty(&self.widgets.indi_drv.cb_guid_cam_drivers);
-        let foc_sensitive = !remote && indi_disconnected && !is_combobox_empty(&self.widgets.indi_drv.cb_focuser_drivers);
-        let flt_wheel_sensitive = !remote && indi_disconnected && !is_combobox_empty(&self.widgets.indi_drv.cb_flt_wheel_drivers);
-        let aux1_sensitive = !remote && indi_disconnected && !is_combobox_empty(&self.widgets.indi_drv.cb_aux1_drivers);
-        let aux2_sensitive = !remote && indi_disconnected && !is_combobox_empty(&self.widgets.indi_drv.cb_aux2_drivers);
-
-        let indi_drivers = self.engine.hal.indi_impl().drivers();
-
-        self.widgets.indi_drv.chb_remote.set_sensitive(!indi_drivers.groups.is_empty() && indi_disconnected);
-        self.widgets.indi_drv.l_mount_drivers.set_sensitive(mnt_sensitive);
-        self.widgets.indi_drv.cb_mount_drivers.set_sensitive(mnt_sensitive);
-        self.widgets.indi_drv.l_camera_drivers.set_sensitive(cam_sensitive);
-        self.widgets.indi_drv.cb_camera_drivers.set_sensitive(cam_sensitive);
-        self.widgets.indi_drv.l_guid_cam_drivers.set_sensitive(guid_cam_sensitive);
-        self.widgets.indi_drv.cb_guid_cam_drivers.set_sensitive(guid_cam_sensitive);
-        self.widgets.indi_drv.l_focuser_drivers.set_sensitive(foc_sensitive);
-        self.widgets.indi_drv.cb_focuser_drivers.set_sensitive(foc_sensitive);
-        self.widgets.indi_drv.l_flt_wheel_drivers.set_sensitive(flt_wheel_sensitive);
-        self.widgets.indi_drv.cb_flt_wheel_drivers.set_sensitive(flt_wheel_sensitive);
-        self.widgets.indi_drv.l_aux1_drivers.set_sensitive(aux1_sensitive);
-        self.widgets.indi_drv.cb_aux1_drivers.set_sensitive(aux1_sensitive);
-        self.widgets.indi_drv.l_aux2_drivers.set_sensitive(aux2_sensitive);
-        self.widgets.indi_drv.cb_aux2_drivers.set_sensitive(aux2_sensitive);
-
-        self.widgets.indi_drv.e_remote_addr.set_sensitive(remote && indi_disconnected);
-
-        enable_actions(&self.window, &[
-            ("enable_all_devs",   indi_connected && remote),
-            ("disable_all_devs",  indi_connected && remote),
-            ("save_devs_options", indi_connected),
-            ("load_devs_options", indi_connected),
-        ]);
+        self.widgets.indi_drv.chb_remote.set_sensitive(state.indi.chb_remote_sensitive);
+        self.widgets.indi_drv.e_remote_addr.set_sensitive(state.indi.e_remote_addr_sensitive);
+        self.widgets.indi_drv.l_mount_drivers.set_sensitive(state.indi.l_mount_drivers_sensitive);
+        self.widgets.indi_drv.cb_mount_drivers.set_sensitive(state.indi.cb_mount_drivers_sensitive);
+        self.widgets.indi_drv.l_camera_drivers.set_sensitive(state.indi.l_camera_drivers_sensitive);
+        self.widgets.indi_drv.cb_camera_drivers.set_sensitive(state.indi.cb_camera_drivers_sensitive);
+        self.widgets.indi_drv.l_guid_cam_drivers.set_sensitive(state.indi.l_guid_cam_drivers_sensitive);
+        self.widgets.indi_drv.cb_guid_cam_drivers.set_sensitive(state.indi.cb_guid_cam_drivers_sensitive);
+        self.widgets.indi_drv.l_focuser_drivers.set_sensitive(state.indi.l_focuser_drivers_sensitive);
+        self.widgets.indi_drv.cb_focuser_drivers.set_sensitive(state.indi.cb_focuser_drivers_sensitive);
+        self.widgets.indi_drv.l_flt_wheel_drivers.set_sensitive(state.indi.l_flt_wheel_drivers_sensitive);
+        self.widgets.indi_drv.cb_flt_wheel_drivers.set_sensitive(state.indi.cb_flt_wheel_drivers_sensitive);
+        self.widgets.indi_drv.l_aux1_drivers.set_sensitive(state.indi.l_aux1_drivers_sensitive);
+        self.widgets.indi_drv.cb_aux1_drivers.set_sensitive(state.indi.cb_aux1_drivers_sensitive);
+        self.widgets.indi_drv.l_aux2_drivers.set_sensitive(state.indi.l_aux2_drivers_sensitive);
+        self.widgets.indi_drv.cb_aux2_drivers.set_sensitive(state.indi.cb_aux2_drivers_sensitive);
     }
 
     fn handler_action_conn_indi(&self) {
@@ -853,6 +839,7 @@ impl HardwareUi {
 
     #[cfg(windows)]
     fn handler_action_disconn_aa(&self) {
+        use crate::hal::HalImpl;
         exec_and_show_error(Some(&self.window), || {
             let aa_hal = self.engine.hal.ascom_alpaca_impl();
             aa_hal.disconnect()?;
@@ -879,13 +866,11 @@ impl HardwareUi {
 
     fn fill_devices_name(&self) {
         fn fill_cb_list(
-            data:       &HardwareUi,
-            cb:         &gtk::ComboBox,
-            group_name: &str,
-            active:     &Option<String>
+            cb:     &gtk::ComboBox,
+            group:  Option<&DriverGroupState>,
+            active: &Option<String>
         ) {
-            let indi_drivers = data.engine.hal.indi_impl().drivers();
-            let Ok(group) = indi_drivers.get_group_by_name(group_name) else { return; };
+            let Some(group) = group else { return; };
             let model = gtk::TreeStore::new(&[String::static_type(), String::static_type()]);
             let mut manufacturer_nodes = HashMap::<&str, gtk::TreeIter>::new();
             model.insert_with_values(None, None, &[(0, &""), (1, &"--")]);
@@ -916,14 +901,18 @@ impl HardwareUi {
             cb.set_active_iter(active_iter.as_ref());
         }
 
+        // Computed before the options read guard is taken (lock order discipline)
+        let driver_groups = crate::api::ui_state::indi_driver_groups(&self.engine);
+        let group = |name: &str| driver_groups.iter().find(|g| g.name == name);
+
         let options = self.engine.options.read().unwrap();
-        fill_cb_list(self, &self.widgets.indi_drv.cb_mount_drivers,     "Telescopes",    &options.indi.mount);
-        fill_cb_list(self, &self.widgets.indi_drv.cb_camera_drivers,    "CCDs",          &options.indi.camera);
-        fill_cb_list(self, &self.widgets.indi_drv.cb_guid_cam_drivers,  "CCDs",          &options.indi.guid_cam);
-        fill_cb_list(self, &self.widgets.indi_drv.cb_focuser_drivers,   "Focusers",      &options.indi.focuser);
-        fill_cb_list(self, &self.widgets.indi_drv.cb_flt_wheel_drivers, "Filter Wheels", &options.indi.flt_wheel);
-        fill_cb_list(self, &self.widgets.indi_drv.cb_aux1_drivers,      "Auxiliary",     &options.indi.aux1);
-        fill_cb_list(self, &self.widgets.indi_drv.cb_aux2_drivers,      "Auxiliary",     &options.indi.aux2);
+        fill_cb_list(&self.widgets.indi_drv.cb_mount_drivers,     group(DRV_GROUP_TELESCOPES),    &options.indi.mount);
+        fill_cb_list(&self.widgets.indi_drv.cb_camera_drivers,    group(DRV_GROUP_CCDS),          &options.indi.camera);
+        fill_cb_list(&self.widgets.indi_drv.cb_guid_cam_drivers,  group(DRV_GROUP_CCDS),          &options.indi.guid_cam);
+        fill_cb_list(&self.widgets.indi_drv.cb_focuser_drivers,   group(DRV_GROUP_FOCUSERS),      &options.indi.focuser);
+        fill_cb_list(&self.widgets.indi_drv.cb_flt_wheel_drivers, group(DRV_GROUP_FILTER_WHEELS), &options.indi.flt_wheel);
+        fill_cb_list(&self.widgets.indi_drv.cb_aux1_drivers,      group(DRV_GROUP_AUXILIARY),     &options.indi.aux1);
+        fill_cb_list(&self.widgets.indi_drv.cb_aux2_drivers,      group(DRV_GROUP_AUXILIARY),     &options.indi.aux2);
     }
 
     fn sync_options_from_widgets(&self) {
@@ -1045,33 +1034,37 @@ impl HardwareUi {
         }
     }
 
-    fn update_window_title(&self) {
-        let options = self.engine.options.read().unwrap();
-        let indi_state = self.indi_state.borrow();
-        let aa_state = self.aa_state.borrow();
+    fn update_window_title(&self, state: &HardwarePanelState, dev_names: &[Option<String>; 5]) {
+        #[cfg(windows)]
+        let aa_active = !state.aa_state.is_inactive();
+        #[cfg(not(windows))]
+        let aa_active = false;
 
-        if !matches!(*indi_state, HalState::Disconnected|HalState::ImplNotDefined) {
+        if !state.indi_state.is_inactive() {
             let dev_list = [
-                ("mnt",     &options.indi.mount),
-                ("cam.",    &options.indi.camera),
-                ("guid.",   &options.indi.guid_cam),
-                ("focus.",  &options.indi.focuser),
-                ("f.wheel", &options.indi.flt_wheel),
+                ("mnt",     &dev_names[0]),
+                ("cam.",    &dev_names[1]),
+                ("guid.",   &dev_names[2]),
+                ("focus.",  &dev_names[3]),
+                ("f.wheel", &dev_names[4]),
             ].iter()
                 .filter_map(|(str, v)| v.as_deref().map(|v| (str, v))) // skip None at v
                 .filter(|(_, v)| !v.is_empty()) // skip empty driver name
                 .map(|(str, v)| format!("{}: {}", str, v))
                 .join(", ");
 
-            drop(options);
             self.main_ui.set_dev_list_and_conn_status(
                 dev_list,
-                indi_state.to_str(true).to_string()
+                state.indi_state.status_label(true)
             );
-        } else if !matches!(*aa_state, HalState::Disconnected|HalState::ImplNotDefined) {
+        } else if aa_active {
+            #[cfg(windows)]
+            let aa_status = state.aa_state.status_label(true);
+            #[cfg(not(windows))]
+            let aa_status = String::new();
             self.main_ui.set_dev_list_and_conn_status(
                 "ASCOM Alpaca".to_string(),
-                aa_state.to_str(true).to_string()
+                aa_status
             );
         } else {
             self.main_ui.set_dev_list_and_conn_status(

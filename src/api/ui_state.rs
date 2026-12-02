@@ -18,7 +18,7 @@ use crate::core::engine::{Engine, ModeKind};
 use crate::core::events::Event;
 use crate::core::mode_polar_align::{PolarAlignCommand, PolarAlignState};
 use crate::core::utils::{FileNameArg, FileNameUtils};
-use crate::hal::{Camera, DeviceType, FrameType, Telescope};
+use crate::hal::{Camera, DeviceType, FrameType, HalImpl, HalState, Telescope};
 use crate::image::raw::CalibrMethods;
 use crate::options::{Binning, GuidingMode, PreviewSource};
 use crate::utils::log_utils::error_to_user_string;
@@ -880,6 +880,217 @@ pub fn preview_panel_state(engine: &Engine) -> PreviewPanelState {
 }
 
 // ---------------------------------------------------------------------------
+// Hardware
+
+/// Serializable mirror of `crate::hal::HalState` for the web contract
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub enum HalConnState {
+    ImplNotDefined,
+    Connecting,
+    Connected,
+    Disconnecting,
+    #[default]
+    Disconnected,
+    Error(String),
+}
+
+impl From<HalState> for HalConnState {
+    fn from(s: HalState) -> Self {
+        match s {
+            HalState::ImplNotDefined => Self::ImplNotDefined,
+            HalState::Connecting     => Self::Connecting,
+            HalState::Connected      => Self::Connected,
+            HalState::Disconnecting  => Self::Disconnecting,
+            HalState::Disconnected   => Self::Disconnected,
+            HalState::Error(text)    => Self::Error(text),
+        }
+    }
+}
+
+impl HalConnState {
+    /// Status text for the connection labels and the window title
+    pub fn status_label(&self, short: bool) -> String {
+        match self {
+            Self::Disconnected | Self::ImplNotDefined => "Disconnected".into(),
+            Self::Connecting    => "Connecting...".into(),
+            Self::Connected     => "Connected".into(),
+            Self::Disconnecting => "Disconnecting...".into(),
+            Self::Error(text)   =>
+                if short { "Connection error".into() }
+                else { format!("Error: {}", text) },
+        }
+    }
+
+    fn can_connect(&self) -> bool {
+        matches!(self, Self::Disconnected | Self::ImplNotDefined | Self::Error(_))
+    }
+
+    /// Not connected and with no connection attempt in progress
+    pub fn is_inactive(&self) -> bool {
+        matches!(self, Self::Disconnected | Self::ImplNotDefined)
+    }
+}
+
+// INDI driver catalog group names (group attribute in /usr/share/indi manifests)
+pub const DRV_GROUP_TELESCOPES:    &str = "Telescopes";
+pub const DRV_GROUP_CCDS:          &str = "CCDs";
+pub const DRV_GROUP_FOCUSERS:      &str = "Focusers";
+pub const DRV_GROUP_FILTER_WHEELS: &str = "Filter Wheels";
+pub const DRV_GROUP_AUXILIARY:     &str = "Auxiliary";
+
+/// One INDI driver combo entry
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct DriverItemState {
+    pub device:       String,
+    pub manufacturer: String,
+}
+
+/// INDI drivers of one device class ("Telescopes", "CCDs", ...)
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct DriverGroupState {
+    pub name:  String,
+    pub items: Vec<DriverItemState>,
+}
+
+/// The full INDI driver catalog (hundreds of entries), loaded once at HAL
+/// creation. Kept out of the fast-changing panel state: the web client fetches
+/// it once per session (GTK uses it once in `fill_devices_name`); the panel
+/// state carries only per-group availability flags.
+pub fn indi_driver_groups(engine: &Engine) -> Vec<DriverGroupState> {
+    engine.hal.indi_impl().drivers()
+        .groups.iter()
+        .map(|g| DriverGroupState {
+            name:  g.name.clone(),
+            items: g.items.iter()
+                .map(|i| DriverItemState {
+                    device:       i.device.clone(),
+                    manufacturer: i.manufacturer.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct IndiDrvPanelState {
+    pub chb_remote_sensitive:          bool,
+    pub e_remote_addr_sensitive:       bool,
+    pub l_mount_drivers_sensitive:     bool,
+    pub cb_mount_drivers_sensitive:    bool,
+    pub l_camera_drivers_sensitive:    bool,
+    pub cb_camera_drivers_sensitive:   bool,
+    pub l_guid_cam_drivers_sensitive:  bool,
+    pub cb_guid_cam_drivers_sensitive: bool,
+    pub l_focuser_drivers_sensitive:   bool,
+    pub cb_focuser_drivers_sensitive:  bool,
+    pub l_flt_wheel_drivers_sensitive: bool,
+    pub cb_flt_wheel_drivers_sensitive: bool,
+    pub l_aux1_drivers_sensitive:      bool,
+    pub cb_aux1_drivers_sensitive:     bool,
+    pub l_aux2_drivers_sensitive:      bool,
+    pub cb_aux2_drivers_sensitive:     bool,
+    pub btn_conn_label:                String,
+    pub btn_disconn_label:             String,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct HardwareActionsState {
+    pub conn_indi:         bool,
+    pub disconn_indi:      bool,
+    pub conn_phd2:         bool,
+    pub disconn_phd2:      bool,
+    #[cfg(windows)]
+    pub conn_aa:           bool,
+    #[cfg(windows)]
+    pub disconn_aa:        bool,
+    pub enable_all_devs:   bool,
+    pub disable_all_devs:  bool,
+    pub save_devs_options: bool,
+    pub load_devs_options: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct HardwarePanelState {
+    pub indi:                   IndiDrvPanelState,
+    pub indi_state:             HalConnState,
+    /// Conn status panel `lbl_indi` text
+    pub indi_conn_status_label: String,
+    pub phd2_working:           bool,
+    #[cfg(windows)]
+    pub aa_state:               HalConnState,
+    pub actions:                HardwareActionsState,
+}
+
+/// `indi.remote` comes in as a caller's snapshot: this function must not lock
+/// options itself (callers often hold the options guard themselves, and the
+/// std RwLock is write-preferring: a nested read attempt deadlocks against a
+/// queued writer)
+pub fn hardware_panel_state(engine: &Engine, remote: bool) -> HardwarePanelState {
+    let indi_state = HalConnState::from(engine.hal.indi_impl().state());
+    let indi_can_connect = indi_state.can_connect();
+    let indi_connected = indi_state == HalConnState::Connected;
+    // Driver selection stays editable in the error state so the user can retry
+    let indi_reconfigurable = matches!(indi_state, HalConnState::Disconnected | HalConnState::Error(_));
+
+    // Existence-only checks: the catalog is large, its contents travel in
+    // `indi_driver_groups()` instead. NOTE: the GTK driver combos are filled
+    // once at UI init and may lag behind this live snapshot
+    let drivers = &engine.hal.indi_impl().drivers().groups;
+    let drivers_known = !drivers.is_empty();
+    // Mirrors the old `!is_combobox_empty()` condition: a group that exists
+    // in the driver list yields a non-empty combo
+    let group_available = |name: &str| drivers.iter().any(|g| g.name == name);
+    let drv_sensitive = |name: &str| !remote && indi_reconfigurable && group_available(name);
+
+    let phd2_working = engine.ext_guider.phd2_conn().is_working();
+
+    #[cfg(windows)]
+    let aa_state = HalConnState::from(engine.hal.ascom_alpaca_impl().state());
+
+    HardwarePanelState {
+        indi: IndiDrvPanelState {
+            chb_remote_sensitive:          drivers_known && indi_reconfigurable,
+            e_remote_addr_sensitive:       remote && indi_reconfigurable,
+            l_mount_drivers_sensitive:     drv_sensitive(DRV_GROUP_TELESCOPES),
+            cb_mount_drivers_sensitive:    drv_sensitive(DRV_GROUP_TELESCOPES),
+            l_camera_drivers_sensitive:    drv_sensitive(DRV_GROUP_CCDS),
+            cb_camera_drivers_sensitive:   drv_sensitive(DRV_GROUP_CCDS),
+            l_guid_cam_drivers_sensitive:  drv_sensitive(DRV_GROUP_CCDS),
+            cb_guid_cam_drivers_sensitive: drv_sensitive(DRV_GROUP_CCDS),
+            l_focuser_drivers_sensitive:   drv_sensitive(DRV_GROUP_FOCUSERS),
+            cb_focuser_drivers_sensitive:  drv_sensitive(DRV_GROUP_FOCUSERS),
+            l_flt_wheel_drivers_sensitive: drv_sensitive(DRV_GROUP_FILTER_WHEELS),
+            cb_flt_wheel_drivers_sensitive: drv_sensitive(DRV_GROUP_FILTER_WHEELS),
+            l_aux1_drivers_sensitive:      drv_sensitive(DRV_GROUP_AUXILIARY),
+            cb_aux1_drivers_sensitive:     drv_sensitive(DRV_GROUP_AUXILIARY),
+            l_aux2_drivers_sensitive:      drv_sensitive(DRV_GROUP_AUXILIARY),
+            cb_aux2_drivers_sensitive:     drv_sensitive(DRV_GROUP_AUXILIARY),
+            btn_conn_label:    if remote { "Connect INDI".into() } else { "Start INDI".into() },
+            btn_disconn_label: if remote { "Disconnect INDI".into() } else { "Stop INDI".into() },
+        },
+        indi_conn_status_label: indi_state.status_label(false),
+        indi_state,
+        phd2_working,
+        #[cfg(windows)]
+        aa_state,
+        actions: HardwareActionsState {
+            conn_indi:         indi_can_connect,
+            disconn_indi:      indi_connected,
+            conn_phd2:         !phd2_working,
+            disconn_phd2:      phd2_working,
+            #[cfg(windows)]
+            conn_aa:           aa_state.can_connect(),
+            #[cfg(windows)]
+            disconn_aa:        aa_state == HalConnState::Connected,
+            enable_all_devs:   indi_connected && remote,
+            disable_all_devs:  indi_connected && remote,
+            save_devs_options: indi_connected,
+            load_devs_options: indi_connected,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 
 #[cfg(test)]
@@ -990,5 +1201,54 @@ mod tests {
         // No image loaded: not color, so WB controls stay insensitive
         let state = preview_panel_state(&engine);
         assert!(!state.scl_wb_red_sensitive);
+    }
+
+    #[test]
+    fn hardware_panel_state_without_connections() {
+        let engine = Engine::new();
+        let state = hardware_panel_state(&engine, false);
+
+        assert_eq!(state.indi_state, HalConnState::Disconnected);
+        assert_eq!(state.indi_conn_status_label, "Disconnected");
+        assert!(state.actions.conn_indi);
+        assert!(!state.actions.disconn_indi);
+        assert!(state.actions.conn_phd2);
+        assert!(!state.actions.disconn_phd2);
+        assert!(!state.phd2_working);
+        assert!(!state.actions.enable_all_devs);
+        assert!(!state.actions.save_devs_options);
+        // The local INDI driver DB is environment-dependent (empty on Windows),
+        // so check the flag invariants instead of exact group contents
+        let driver_groups = indi_driver_groups(&engine);
+        let has_telescopes = driver_groups.iter().any(|g| g.name == "Telescopes");
+        assert_eq!(state.indi.cb_mount_drivers_sensitive, has_telescopes);
+        assert_eq!(state.indi.l_mount_drivers_sensitive, has_telescopes);
+        assert_eq!(state.indi.chb_remote_sensitive, !driver_groups.is_empty());
+        assert!(!state.indi.e_remote_addr_sensitive);
+        assert_eq!(state.indi.btn_conn_label, "Start INDI");
+        assert_eq!(state.indi.btn_disconn_label, "Stop INDI");
+    }
+
+    #[test]
+    fn hal_conn_state_labels() {
+        assert_eq!(HalConnState::Disconnected.status_label(false), "Disconnected");
+        assert_eq!(HalConnState::Connecting.status_label(false), "Connecting...");
+        assert_eq!(HalConnState::Connected.status_label(true), "Connected");
+        assert_eq!(HalConnState::Error("boom".into()).status_label(false), "Error: boom");
+        assert_eq!(HalConnState::Error("boom".into()).status_label(true), "Connection error");
+        assert_eq!(HalConnState::from(HalState::Error("x".into())), HalConnState::Error("x".into()));
+        assert_eq!(HalConnState::from(HalState::Connecting), HalConnState::Connecting);
+    }
+
+    #[test]
+    fn hardware_panel_state_follows_remote_option() {
+        let engine = Engine::new();
+        engine.options.write().unwrap().indi.remote = true;
+        let state = hardware_panel_state(&engine, true);
+        // Disconnected: the remote address is editable, the driver combos are not
+        assert!(state.indi.e_remote_addr_sensitive);
+        assert!(!state.indi.cb_camera_drivers_sensitive);
+        assert_eq!(state.indi.btn_conn_label, "Connect INDI");
+        assert_eq!(state.indi.btn_disconn_label, "Disconnect INDI");
     }
 }
