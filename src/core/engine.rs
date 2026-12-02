@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    core::{cam_ctrl::*, cur_devices::CurDevices, live_stacking::LiveStacking, preview::{Preview, ResultImageInfo}, raw_calibration::{CalibrParams, RawCalibration}, utils::FileNameUtils}, guiding::external_guider::*, hal::{events::HalEvent, *}, image::io::FromFileCameraShot, options::*, sky_math::math::EqCoord, utils::{log_utils::{error_to_user_string, log_if_error}, timer::*},
+    core::{cam_ctrl::*, cur_devices::CurDevices, live_stacking::LiveStacking, preview::{Preview, ResultImageInfo}, raw_calibration::{CalibrParams, RawCalibration}, utils::FileNameUtils}, guiding::external_guider::*, hal::{events::HalEvent, *}, image::io::FromFileCameraShot, options::*, sky_math::math::EqCoord, utils::{log_utils::{error_to_log_string, error_to_user_string, log_if_error}, timer::*},
 };
 
 use super::{
@@ -735,7 +735,7 @@ impl Engine {
 
     /// Log an error of a queued command and report it to the UI as `Event::Error`
     pub(crate) fn report_command_error(engine: &Engine, context: &str, error: eyre::Report) {
-        log::error!("Error {}: {:#}", context, error);
+        log::error!("Error {}: {}", context, error_to_log_string(&error));
         engine.events.send(Event::Error(format!("{}: {}", context, error_to_user_string(&error))));
     }
 

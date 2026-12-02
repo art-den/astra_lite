@@ -50,9 +50,23 @@ pub fn start_logger(log_path: &Path) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Error text for the user: full chain in debug builds, top-level message otherwise
+/// Error text for the user: full chain in debug builds, top-level message otherwise.
+/// The stack backtrace is omitted: it goes to the log only (`error_to_log_string`)
 pub fn error_to_user_string(err: &eyre::Report) -> String {
-    if cfg!(debug_assertions) { format!("{:?}", err) } else { err.to_string() }
+    if !cfg!(debug_assertions) { return err.to_string(); }
+    let full = format!("{:?}", err);
+    // eyre gives no separate access to Location/backtrace, so cut the
+    // backtrace section off the Debug format (eyre writes this exact header)
+    match full.split_once("\n\nStack backtrace:\n") {
+        Some((without_trace, _)) => without_trace.to_string(),
+        None => full,
+    }
+}
+
+/// Error text for the log: in debug builds also includes Location and stack backtrace
+/// (backtraces are captured only in debug builds)
+pub fn error_to_log_string(err: &eyre::Report) -> String {
+    if cfg!(debug_assertions) { format!("{:?}", err) } else { format!("{:#}", err) }
 }
 
 /// If `res` is `Err`, logs the error with `context`.
@@ -76,5 +90,42 @@ pub fn cleanup_old_logs(log_path: &Path, days_to_save: usize) {
         if elapsed.as_secs() > max_elapsed {
             _ = fs::remove_file(&path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct DummyError;
+    impl std::fmt::Display for DummyError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "dummy error") }
+    }
+    impl std::error::Error for DummyError {}
+
+    fn make_report() -> eyre::Report {
+        let res: Result<(), DummyError> = Err(DummyError);
+        res.unwrap_err().into()
+    }
+
+    #[test]
+    fn user_string_has_location_but_no_backtrace() {
+        if !cfg!(debug_assertions) { return; }
+        let user = error_to_user_string(&make_report());
+        assert!(user.contains("dummy error"));
+        assert!(user.contains("Location:"));
+        assert!(!user.contains("Stack backtrace"));
+    }
+
+    #[test]
+    fn log_string_has_backtrace() {
+        if !cfg!(debug_assertions) { return; }
+        // Skip if backtrace capturing is disabled in the test env (cargo test sets RUST_BACKTRACE=1)
+        if std::backtrace::Backtrace::capture().status() != std::backtrace::BacktraceStatus::Captured {
+            return;
+        }
+        let log = error_to_log_string(&make_report());
+        assert!(log.contains("Stack backtrace:"));
     }
 }

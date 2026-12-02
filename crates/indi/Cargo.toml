@@ -13,7 +13,8 @@ path = "src/lib.rs"
 [dependencies]
 bitflags = { version = "2", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-eyre = "0.6"
+# >=0.6.14: older versions were built without backtrace capture on stable rustc
+eyre = "0.6.14"
 itertools = "0.10"
 log = "0.4"
 once_cell = "1"

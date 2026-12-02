@@ -21,7 +21,7 @@ use crate::core::utils::{FileNameArg, FileNameUtils};
 use crate::hal::{Camera, DeviceType, FrameType, HalImpl, HalState, Telescope};
 use crate::image::raw::CalibrMethods;
 use crate::options::{Binning, GuidingMode, PreviewSource};
-use crate::utils::log_utils::error_to_user_string;
+use crate::utils::log_utils::{error_to_log_string, error_to_user_string};
 
 /// Serializable spinbutton range + parameters (mirrors `correct_spinbutton_by_range`).
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
@@ -56,7 +56,7 @@ fn hal_or_report<T>(
     match query() {
         Ok(v) => Some(v),
         Err(e) => {
-            log::error!("Panel state: {} failed: {:#}", what, e);
+            log::error!("Panel state: {} failed: {}", what, error_to_log_string(&e));
             engine.events.send(Event::ErrorMessage(format!("{}: {}", what, error_to_user_string(&e))));
             None
         }

@@ -706,7 +706,10 @@ impl DevicesWatchdog {
             return Ok(());
         }
         for err in errors.iter().skip(1) {
-            log::error!("Additional camera error from device watchdog: {:#}", err);
+            log::error!(
+                "Additional camera error from device watchdog: {}",
+                crate::utils::log_utils::error_to_log_string(err)
+            );
         }
 
         Err(errors.remove(0))

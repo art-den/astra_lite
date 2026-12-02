@@ -18,7 +18,9 @@ default-members = [".", "crates/starsolver"]
 gtk = "0.18"
 pangocairo = "0.18"
 async-channel = "2.0"
-eyre = "0.6"
+# >=0.6.14: older versions were built without backtrace capture on stable rustc
+# (broken build.rs probe), so error reports lost stack traces
+eyre = "0.6.14"
 bitstream-io="4.10"
 itertools = "0.10"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
