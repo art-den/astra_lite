@@ -1,4 +1,4 @@
-use std::{io::Cursor, ops::RangeInclusive, sync::{Arc, Mutex}};
+use std::{collections::HashMap, io::Cursor, ops::RangeInclusive, sync::{Arc, Mutex}};
 use itertools::Itertools;
 use crate::{
     hal::{events::*, hal_indi::dev_watchdog::DevicesWatchdog, *},
@@ -30,6 +30,12 @@ pub struct IndiHalImpl {
     indi_evt_subscr: Mutex<Option<EventHandlerId>>,
     dev_watchdog:    Mutex<DevicesWatchdog>,
     indi_drivers:    indi::Drivers,
+    /// Devices announced on the INDI bus since the last full disconnect, by id.
+    /// The indi crate clears its device list before reporting `Disconnected`,
+    /// so this registry replays per-device `DeviceDisconnected` events on a
+    /// full disconnect. Entries survive `Error` state: a reconnect re-announces
+    /// them, stale ones can only cause a redundant event on the next drain.
+    known_devices:   Mutex<HashMap<String, DeviceType>>,
 }
 
 impl IndiHalImpl {
@@ -56,6 +62,7 @@ impl IndiHalImpl {
             indi_evt_subscr: Mutex::new(None),
             dev_watchdog:    Mutex::new(dev_watchdog),
             indi_drivers:    drivers,
+            known_devices:   Mutex::new(HashMap::new()),
         });
 
         let self_ = Arc::clone(&result);
@@ -147,7 +154,8 @@ impl IndiHalImpl {
         let result = || -> eyre::Result<()> {
             match event {
                 indi::Event::ConnChange(state) => {
-                    if state == indi::ConnState::Disconnected {
+                    let full_disconnect = state == indi::ConnState::Disconnected;
+                    if full_disconnect {
                         self.dev_watchdog.lock().unwrap().reset_all();
                     } else if matches!(state, indi::ConnState::Error(_)) {
                         // Reconnect can go Error -> Connecting -> Connected, so the
@@ -163,6 +171,18 @@ impl IndiHalImpl {
                         indi::ConnState::Error(err_str) => HalState::Error(err_str),
                     };
                     self.event_handlers.send(HalEvent::StateChanged(hal_state));
+                    if full_disconnect {
+                        // The whole connection is gone: report every known device
+                        // as disconnected (same order as the Alpaca HAL: state
+                        // first, then devices)
+                        let dropped: Vec<DeviceInfo> = self.known_devices.lock().unwrap()
+                            .drain()
+                            .map(|(id, type_)| DeviceInfo { id: id.clone(), name: id, type_ })
+                            .collect();
+                        for device in dropped {
+                            self.event_handlers.send(HalEvent::DeviceDisconnected(Arc::new(device)));
+                        }
+                    }
                 }
                 indi::Event::NewDevice(evt) => if evt.connected {
                     self.process_device_connect_evt(&evt.device_name, evt.interface, evt.connected);
@@ -433,6 +453,7 @@ impl IndiHalImpl {
             }
         };
 
+        self.track_device(device_name, device_type, connected);
         self.event_handlers.send(make_event(
             device_name.to_string(),
             device_name.to_string(),
@@ -444,7 +465,18 @@ impl IndiHalImpl {
         // on disconnect.
         if interface.contains(indi::DriverInterface::CCD) {
             let ccd2 = ccd2_id(device_name);
+            self.track_device(&ccd2, device_type, connected);
             self.event_handlers.send(make_event(ccd2.clone(), ccd2));
+        }
+    }
+
+    /// Mirrors bus announcements into `known_devices`
+    fn track_device(&self, id: &str, type_: DeviceType, announced: bool) {
+        let mut known = self.known_devices.lock().unwrap();
+        if announced {
+            known.insert(id.to_string(), type_);
+        } else {
+            known.remove(id);
         }
     }
 
@@ -1305,5 +1337,69 @@ mod tests {
     fn test_ccd2_id() {
         assert_eq!(ccd2_id("MYCAM"), "MYCAM_CCD2");
         assert_eq!(ccd2_id("CCD Simulator"), "CCD Simulator_CCD2");
+    }
+
+    #[test]
+    fn full_disconnect_replays_device_disconnected() {
+        let event_handlers = Arc::new(HalEventHandlers::new());
+        let events: Arc<Mutex<Vec<(String, DeviceType)>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let events = Arc::clone(&events);
+            event_handlers.connect(move |event| match event {
+                HalEvent::StateChanged(HalState::Disconnected) =>
+                    events.lock().unwrap().push(("state_disconnected".into(), DeviceType::empty())),
+                HalEvent::DeviceDisconnected(info) =>
+                    events.lock().unwrap().push((info.id.clone(), info.type_)),
+                _ => {}
+            });
+        }
+        let indi = Arc::new(indi::Connection::new());
+        let hal = Arc::new(IndiHalImpl {
+            indi:            Arc::clone(&indi),
+            event_handlers:  Arc::clone(&event_handlers),
+            indi_evt_subscr: Mutex::new(None),
+            dev_watchdog:    Mutex::new(DevicesWatchdog::new(&indi, &event_handlers)),
+            indi_drivers:    indi::Drivers::new_empty(),
+            known_devices:   Mutex::new(HashMap::new()),
+        });
+
+        // A CCD Simulator with a filter wheel role (interface 22), as in the
+        // original bug repro
+        hal.process_device_connect_evt(
+            &Arc::new("CCD Simulator".to_string()),
+            indi::DriverInterface::CCD | indi::DriverInterface::GUIDER | indi::DriverInterface::FILTER,
+            true,
+        );
+        hal.process_device_connect_evt(
+            &Arc::new("Telescope Simulator".to_string()),
+            indi::DriverInterface::TELESCOPE,
+            true,
+        );
+        hal.process_device_connect_evt(
+            &Arc::new("Gone Focuser".to_string()),
+            indi::DriverInterface::FOCUSER,
+            true,
+        );
+        // Removed from the bus before the full disconnect: must not replay
+        hal.process_device_connect_evt(
+            &Arc::new("Gone Focuser".to_string()),
+            indi::DriverInterface::FOCUSER,
+            false,
+        );
+
+        events.lock().unwrap().clear();
+        hal.indi_event_handler(indi::Event::ConnChange(indi::ConnState::Disconnected));
+
+        let evs = events.lock().unwrap();
+        assert_eq!(evs[0].0, "state_disconnected", "state event must precede device events");
+        let ids: Vec<&str> = evs[1..].iter().map(|(id, _)| id.as_str()).collect();
+        assert!(ids.contains(&"CCD Simulator"));
+        assert!(ids.contains(&"CCD Simulator_CCD2"));
+        assert!(ids.contains(&"Telescope Simulator"));
+        assert!(!ids.contains(&"Gone Focuser"));
+        assert_eq!(ids.len(), 3, "unexpected extra replays: {ids:?}");
+        let ccd = evs.iter().find(|(id, _)| id == "CCD Simulator").unwrap();
+        assert!(ccd.1.contains(DeviceType::FLT_WHEEL), "replayed type must keep all roles");
+        assert!(hal.known_devices.lock().unwrap().is_empty());
     }
 }

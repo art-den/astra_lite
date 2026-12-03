@@ -226,7 +226,14 @@ impl Hal {
         // Drop the connection's own event handlers before tearing down its
         // threads, so no events fire into dying subscribers.
         self.indi.indi().disconnect_all_event_handlers();
-        let disconnect_res = self.indi.indi().disconnect_and_wait();
+        // The UI may have disconnected earlier; then there is nothing to tear down
+        let disconnect_res = match self.indi.indi().disconnect_and_wait() {
+            Err(::indi::Error::WrongSequence(msg)) => {
+                log::info!("INDI already disconnected: {msg}");
+                Ok(())
+            }
+            other => other,
+        };
         log_if_error(&disconnect_res, "Disconnect INDI on Hal::disconnect_all");
         log::info!("Done!");
 
