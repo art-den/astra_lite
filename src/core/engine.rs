@@ -17,7 +17,7 @@ use super::{
     mode_goto::*,
     mode_mnt_calib::*,
     commands::*,
-    mode_polar_align::PolarAlignMode,
+    mode_polar_align::{PolarAlignMode, PolarAlignmentEvent},
     mode_camera::*,
     mode_waiting::*
 };
@@ -109,6 +109,9 @@ pub struct Engine {
     pub preview:        Arc<Preview>,
     pub live_stacking:  Arc<LiveStacking>,
     pub ext_guider:     Arc<ExternalGuiderCtrl>,
+    /// Last polar-alignment error event; engine-side cache so the readout
+    /// survives Stop/abort until the next start/restart.
+    pub pa_last_error:  Arc<RwLock<Option<PolarAlignmentEvent>>>,
 
     /// Engine modes. Lock order: modes -> options. Drop `preview.*` /
     /// `live_stacking.*` guards before engine notifications (they take this lock).
@@ -175,6 +178,7 @@ impl Engine {
             timer:              Arc::new(Timer::new()),
             img_proc_stop_flag: Mutex::new(Arc::new(AtomicBool::new(false))),
             ext_guider:         ExternalGuiderCtrl::new(),
+            pa_last_error:      Arc::new(RwLock::new(None)),
             cur_devices,
             hal,
             frame_processing,

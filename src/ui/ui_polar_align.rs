@@ -2,12 +2,10 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 use gtk::{glib::{self, clone}, pango, prelude::*};
 use macros::FromBuilder;
 use crate::{
-    core::{commands::{Command, ModeCommand, ModeStart}, engine::{Engine, ModeKind}, events::*, mode_polar_align::{PolarAlignCommand, PolarAlignMode, PolarAlignmentEvent}},
+    core::{commands::{Command, ModeCommand, ModeStart}, engine::{Engine, ModeKind}, events::*, mode_polar_align::{PolarAlignCommand, PolarAlignMode}},
     hal::{DeviceType, events::HalEvent},
     options::*,
-    sky_math::math::*,
 };
-use ::indi::degree_to_str_short;
 use super::{gtk_utils::{self, *}, module::*, ui_main::*, utils::*};
 
 pub fn init_ui(
@@ -136,9 +134,6 @@ impl UiModule for PolarAlignUi {
                 self.update_mount_speed_list();
                 self.correct_widgets_props();
             }
-            Event::PolarAlignment(event) => {
-                self.show_polar_alignment_error(event);
-            }
             Event::NeedRefreshOptionsView => {
                 self.correct_widgets_props();
             }
@@ -243,6 +238,35 @@ impl PolarAlignUi {
             ("stop_polar_alignment",    s.actions.stop_polar_alignment),
             ("pa_manual_refresh",       s.actions.pa_manual_refresh),
         ]);
+
+        match &s.last_error {
+            Some(e) => {
+                self.widgets.l_step.set_label(&format!("({})", e.step));
+                self.widgets.l_alt_err.set_label(&e.alt_err);
+                self.widgets.l_az_err.set_label(&e.az_err);
+                self.widgets.l_tot_err.set_label(&e.total_err);
+                self.widgets.l_alt_err_arr.set_label(&e.alt_arrow.to_string());
+                self.widgets.l_az_err_arr.set_label(&e.az_arrow.to_string());
+
+                let alt_attrs = pango::AttrList::new();
+                alt_attrs.insert(pango::AttrSize::new((e.alt_scale as i32) * 10 * pango::SCALE));
+                self.widgets.l_alt_err_arr.set_attributes(Some(&alt_attrs));
+
+                let az_attrs = pango::AttrList::new();
+                az_attrs.insert(pango::AttrSize::new((e.az_scale as i32) * 10 * pango::SCALE));
+                self.widgets.l_az_err_arr.set_attributes(Some(&az_attrs));
+            }
+            None => {
+                self.widgets.l_step.set_label("");
+                self.widgets.l_alt_err.set_label("---");
+                self.widgets.l_az_err.set_label("---");
+                self.widgets.l_tot_err.set_label("---");
+                self.widgets.l_alt_err_arr.set_label("");
+                self.widgets.l_az_err_arr.set_label("");
+                self.widgets.l_alt_err_arr.set_attributes(None);
+                self.widgets.l_az_err_arr.set_attributes(None);
+            }
+        }
     }
 
     fn connect_delayed_actions_events(self: &Rc<Self>) {
@@ -351,56 +375,5 @@ impl PolarAlignUi {
             self.engine.exec_mode_command(ModeCommand::PolarAlign(PolarAlignCommand::ManualRefresh))?;
             Ok(())
         });
-    }
-
-    fn show_polar_alignment_error(&self, event: &PolarAlignmentEvent) {
-        match event {
-            PolarAlignmentEvent::Error { horiz, total, step } => {
-                self.widgets.l_step.set_label(&format!("({})", step));
-
-                let alt_err_str = degree_to_str_short(radian_to_degree(horiz.alt));
-                self.widgets.l_alt_err.set_label(&alt_err_str);
-
-                let az_err_str = degree_to_str_short(radian_to_degree(horiz.az));
-                self.widgets.l_az_err.set_label(&az_err_str);
-
-                let total_err_str = degree_to_str_short(radian_to_degree(*total));
-                self.widgets.l_tot_err.set_label(&total_err_str);
-
-                let alt_err_arrow = if horiz.alt < 0.0 { "↑" } else { "↓" };
-                let az_err_arrow = if horiz.az < 0.0 { "→" } else { "←" };
-                self.widgets.l_alt_err_arr.set_label(alt_err_arrow);
-                self.widgets.l_az_err_arr.set_label(az_err_arrow);
-
-                let set_all_label_size = |label: &gtk::Label, err: f64| {
-                    let err_minutes = f64::abs(radian_to_degree(err) * 60.0);
-                    let scale = if err_minutes > 60.0 {
-                        5
-                    } else if err_minutes > 2.0 {
-                        3
-                    } else {
-                        1
-                    };
-
-                    let alt_attrs = pango::AttrList::new();
-                    let attr_alt_size = pango::AttrSize::new(scale * 10 * pango::SCALE);
-                    alt_attrs.insert(attr_alt_size);
-
-                    label.set_attributes(Some(&alt_attrs));
-                };
-
-                set_all_label_size(&self.widgets.l_alt_err_arr, horiz.alt);
-                set_all_label_size(&self.widgets.l_az_err_arr, horiz.az);
-            }
-            PolarAlignmentEvent::Empty => {
-                self.widgets.l_step.set_label("");
-                self.widgets.l_alt_err.set_label("---");
-                self.widgets.l_az_err.set_label("---");
-                self.widgets.l_tot_err.set_label("---");
-
-                self.widgets.l_alt_err_arr.set_text("");
-                self.widgets.l_az_err_arr.set_text("");
-            }
-        }
     }
 }

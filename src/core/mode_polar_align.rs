@@ -217,7 +217,7 @@ enum Step {
     Corr,
 }
 
-#[derive(Clone)]
+#[derive(Serialize, Debug, Clone)]
 pub enum PolarAlignmentEvent {
     Empty,
     Error{
@@ -244,6 +244,9 @@ pub struct PolarAlignMode {
     image_time:   Option<NaiveDateTime>,
     initial_crd:  Option<EqCoord>,
     step_cnt:     usize,
+    /// Engine-side cache of the last error event (shared with `Engine`),
+    /// so the readout survives Stop until the next start/restart.
+    pa_last_error: Arc<RwLock<Option<PolarAlignmentEvent>>>,
 }
 
 impl PolarAlignMode {
@@ -386,6 +389,7 @@ impl PolarAlignMode {
             image_time:  None,
             initial_crd: None,
             step_cnt:    0,
+            pa_last_error: Arc::clone(&engine.pa_last_error),
             camera,
             telescope,
             cam_opts,
@@ -581,19 +585,20 @@ impl PolarAlignMode {
         Ok(())
     }
 
-    fn notify_error(&self) -> eyre::Result<()> {
+    fn notify_error(&mut self) -> eyre::Result<()> {
         let Some((horiz, total)) = self.alignment.pole_error() else {
             eyre::bail!("Mount pole is not calculated!");
         };
-        self.subscribers.send(Event::PolarAlignment(PolarAlignmentEvent::Error {
-            horiz, total, step: self.step_cnt
-        }));
+        let event = PolarAlignmentEvent::Error { horiz, total, step: self.step_cnt };
+        *self.pa_last_error.write().unwrap() = Some(event.clone());
+        self.subscribers.send(Event::PolarAlignment(event));
         Ok(())
     }
 
     fn restart(&mut self) -> eyre::Result<()> {
         if let Some(initial_crd) = self.initial_crd {
             self.abort()?;
+            *self.pa_last_error.write().unwrap() = None;
             self.subscribers.send(Event::PolarAlignment(PolarAlignmentEvent::Empty));
             self.goto_impl(initial_crd.ra, initial_crd.dec)?;
             self.alignment.clear();
@@ -673,6 +678,7 @@ impl Mode for PolarAlignMode {
             dec: degree_to_radian(dec),
         });
 
+        *self.pa_last_error.write().unwrap() = None;
         self.subscribers.send(Event::PolarAlignment(PolarAlignmentEvent::Empty));
 
         self.start_capture()?;

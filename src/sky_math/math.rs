@@ -86,7 +86,8 @@ fn test_eq_coord_to_sphere() {
 //  | /
 //  |/
 //  *----->Y(az=Pi/2,alt=0) East
-#[derive(Clone, Copy)]
+// NOTE: `Debug` is implemented manually below (formats alt/az as strings)
+#[derive(Clone, Copy, Serialize)]
 pub struct HorizCoord {
     pub alt: f64,
     pub az:  f64,

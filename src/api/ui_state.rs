@@ -16,14 +16,15 @@ use serde::Serialize;
 use crate::core::commands::{ModeCommand, ModeCommandReply};
 use crate::core::engine::{Engine, ModeKind};
 use crate::core::events::Event;
-use crate::core::mode_polar_align::{PolarAlignCommand, PolarAlignState};
+use crate::core::mode_polar_align::{PolarAlignCommand, PolarAlignState, PolarAlignmentEvent};
 use crate::core::utils::{FileNameArg, FileNameUtils};
 use crate::guiding::external_guider::ExtGuiderState;
 use crate::hal::{Camera, DeviceType, FrameType, HalImpl, HalState, Telescope, TelescopeState};
 use crate::image::raw::CalibrMethods;
 use crate::options::{Binning, GuidingMode, PreviewSource};
+use crate::sky_math::math::{HorizCoord, radian_to_degree};
 use crate::utils::log_utils::{error_to_log_string, error_to_user_string};
-use ::indi::{degree_to_str, hour_to_str};
+use ::indi::{degree_to_str, degree_to_str_short, hour_to_str};
 
 /// Serializable spinbutton range + parameters (mirrors `correct_spinbutton_by_range`).
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
@@ -739,6 +740,49 @@ pub struct PolarAlignActionsState {
     pub pa_manual_refresh:       bool,
 }
 
+/// Alignment-error readout (`l_step` + error strings + direction arrows).
+/// NOTE: `Default` renders `'\0'` arrows — placeholder only; never render
+/// `PolarAlignErrorState::default()`.
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct PolarAlignErrorState {
+    pub step:      usize,
+    pub alt_err:   String,
+    pub az_err:    String,
+    pub total_err: String,
+    pub alt_arrow: char,
+    pub az_arrow:  char,
+    pub alt_scale: u32,
+    pub az_scale:  u32,
+}
+
+/// Font-size tier for an arrow label from |error| in arc-minutes:
+/// >60' -> 5, >2' -> 3, else 1 (GTK applies it as `pango::AttrSize`).
+fn pa_err_scale_tier(err: f64) -> u32 {
+    let minutes = f64::abs(radian_to_degree(err) * 60.0);
+    if minutes > 60.0 {
+        5
+    } else if minutes > 2.0 {
+        3
+    } else {
+        1
+    }
+}
+
+/// Builds the error-readout state from a raw measurement; formatting, arrows
+/// and scale tiers moved verbatim from the GTK panel.
+fn pa_error_state(horiz: &HorizCoord, total: f64, step: usize) -> PolarAlignErrorState {
+    PolarAlignErrorState {
+        step,
+        alt_err:   degree_to_str_short(radian_to_degree(horiz.alt)),
+        az_err:    degree_to_str_short(radian_to_degree(horiz.az)),
+        total_err: degree_to_str_short(radian_to_degree(total)),
+        alt_arrow: if horiz.alt < 0.0 { '↑' } else { '↓' },
+        az_arrow:  if horiz.az < 0.0 { '→' } else { '←' },
+        alt_scale: pa_err_scale_tier(horiz.alt),
+        az_scale:  pa_err_scale_tier(horiz.az),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
 pub struct PolarAlignPanelState {
     pub chb_auto_refresh_sensitive: bool,
@@ -746,6 +790,9 @@ pub struct PolarAlignPanelState {
     // NOTE: HAL property query, recomputed on every state build; consider a
     // separate on-demand struct (only the speed combobox uses it)
     pub slew_speed_list:            Vec<IdLabel>,
+    /// `None` = no measurement to show (mode inactive / not yet measured)
+    /// -> the panel renders its `"---"`/`""` defaults.
+    pub last_error:                 Option<PolarAlignErrorState>,
 }
 
 pub fn polar_align_panel_state(engine: &Arc<Engine>) -> PolarAlignPanelState {
@@ -780,6 +827,15 @@ pub fn polar_align_panel_state(engine: &Arc<Engine>) -> PolarAlignPanelState {
         allow_refresh = matches!(state, PolarAlignState::WaitForManualRefresh);
     }
 
+    // Engine-side cache: readable even when the mode is inactive, so the
+    // readout survives Stop until the next start/restart. No modes/options
+    // guard is held here; the cache is a leaf lock.
+    let last_error = match engine.pa_last_error.read().unwrap().as_ref() {
+        Some(PolarAlignmentEvent::Error { horiz, total, step }) =>
+            Some(pa_error_state(horiz, *total, *step)),
+        _ => None,
+    };
+
     PolarAlignPanelState {
         chb_auto_refresh_sensitive: !polar_align,
         actions:                    PolarAlignActionsState {
@@ -789,6 +845,7 @@ pub fn polar_align_panel_state(engine: &Arc<Engine>) -> PolarAlignPanelState {
             pa_manual_refresh:       allow_refresh && !auto_refresh,
         },
         slew_speed_list,
+        last_error,
     }
 }
 
@@ -1392,10 +1449,66 @@ mod tests {
         assert!(!polar.actions.restart_polar_alignment);
         assert!(!polar.actions.stop_polar_alignment);
         assert!(!polar.actions.pa_manual_refresh);
+        assert!(polar.last_error.is_none());
 
         let preview = preview_panel_state(&engine);
         assert!(!preview.cb_color_sensitive);
         assert!(!preview.scl_wb_red_sensitive);
+    }
+
+    #[test]
+    fn pa_error_state_formats_readout() {
+        use crate::sky_math::math::degree_to_radian;
+        let arcmin = |m: f64| degree_to_radian(m / 60.0);
+
+        // Sign -> arrow: alt <0 -> '↑', >=0 -> '↓'; az <0 -> '→', >=0 -> '←'
+        let s = pa_error_state(&HorizCoord { alt: arcmin(-5.0), az: arcmin(-5.0) }, arcmin(5.0), 3);
+        assert_eq!(s.step, 3);
+        assert_eq!(s.alt_arrow, '↑');
+        assert_eq!(s.az_arrow, '→');
+
+        let s = pa_error_state(&HorizCoord { alt: arcmin(5.0), az: arcmin(5.0) }, arcmin(5.0), 0);
+        assert_eq!(s.alt_arrow, '↓');
+        assert_eq!(s.az_arrow, '←');
+
+        // Zero is not negative -> same branch as positive
+        let s = pa_error_state(&HorizCoord { alt: 0.0, az: 0.0 }, 0.0, 0);
+        assert_eq!(s.alt_arrow, '↓');
+        assert_eq!(s.az_arrow, '←');
+
+        // Scale tiers: <=2' -> 1, (2', 60'] -> 3, >60' -> 5 (boundaries are strict >)
+        let s = pa_error_state(&HorizCoord { alt: arcmin(1.9), az: arcmin(1.9) }, 0.0, 0);
+        assert_eq!((s.alt_scale, s.az_scale), (1, 1));
+        let s = pa_error_state(&HorizCoord { alt: arcmin(2.1), az: arcmin(2.1) }, 0.0, 0);
+        assert_eq!((s.alt_scale, s.az_scale), (3, 3));
+        let s = pa_error_state(&HorizCoord { alt: arcmin(59.9), az: arcmin(59.9) }, 0.0, 0);
+        assert_eq!((s.alt_scale, s.az_scale), (3, 3));
+        let s = pa_error_state(&HorizCoord { alt: arcmin(60.1), az: arcmin(60.1) }, 0.0, 0);
+        assert_eq!((s.alt_scale, s.az_scale), (5, 5));
+
+        // Text equality against the same formatting the GTK panel used to do
+        let horiz = HorizCoord { alt: arcmin(7.5), az: arcmin(-3.25) };
+        let total = arcmin(12.0);
+        let s = pa_error_state(&horiz, total, 4);
+        assert_eq!(s.alt_err, degree_to_str_short(radian_to_degree(horiz.alt)));
+        assert_eq!(s.az_err, degree_to_str_short(radian_to_degree(horiz.az)));
+        assert_eq!(s.total_err, degree_to_str_short(radian_to_degree(total)));
+    }
+
+    #[test]
+    fn polar_align_panel_state_exposes_cached_last_error() {
+        use crate::sky_math::math::degree_to_radian;
+        let engine = Engine::new();
+        let horiz = HorizCoord { alt: degree_to_radian(0.5), az: degree_to_radian(-0.25) };
+        *engine.pa_last_error.write().unwrap() = Some(PolarAlignmentEvent::Error {
+            horiz, total: degree_to_radian(1.0), step: 7,
+        });
+
+        let state = polar_align_panel_state(&engine);
+        let e = state.last_error.as_ref().expect("a cached error must be exposed");
+        assert_eq!(e.step, 7);
+        assert_eq!(e.alt_err, degree_to_str_short(radian_to_degree(horiz.alt)));
+        assert_eq!(e.az_err, degree_to_str_short(radian_to_degree(horiz.az)));
     }
 
     #[test]
