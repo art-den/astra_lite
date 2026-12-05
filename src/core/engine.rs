@@ -390,6 +390,12 @@ impl Engine {
             HalEvent::CameraBeforeShot(camera_id) => {
                 self.save_shot_metadata(camera_id.as_str());
             }
+            HalEvent::CameraCcdTempChanged { device_id, temperature } => {
+                self.cur_devices.cache_cam_ccd_temp(device_id.as_str(), *temperature);
+            }
+            HalEvent::CameraCoolerPwrChanged { device_id, power } => {
+                self.cur_devices.cache_cam_cooler_pwr(device_id.as_str(), *power);
+            }
             _ => {}
         }
         Ok(())

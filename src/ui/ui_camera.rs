@@ -388,12 +388,7 @@ impl UiModule for CameraUi {
             Event::FlatExposureCalculated(exp_value) => {
                 self.widgets.frame.spb_exp.set_value(*exp_value);
             }
-            Event::CameraDeviceChanged(new_camera_id) => {
-                if self.widgets.common.cb_cam_list.active_id().as_deref() != Some(new_camera_id) {
-                    self.excl.exec(|| {
-                        self.widgets.common.cb_cam_list.set_active_id(Some(new_camera_id));
-                    });
-                }
+            Event::CameraDeviceChanged(_) => {
                 // The state must be built before the options read guard is taken:
                 // camera_panel_state() locks options itself (std RwLock read is not reentrant)
                 let state = crate::api::ui_state::camera_panel_state(&self.engine);
@@ -404,10 +399,6 @@ impl UiModule for CameraUi {
                 self.show_ctrl_options(&options);
                 self.show_calibr_options(&options);
 
-                // Show new total time
-
-                self.show_total_raw_time_impl(&options);
-
                 // Show calibration files
 
                 self.show_calibr_label(&state);
@@ -417,7 +408,7 @@ impl UiModule for CameraUi {
                 self.fill_conv_gain_items_list_impl(&state, &options);
                 drop(options);
 
-                self.correct_widgets_props();
+                self.apply_widgets_state(&state);
             }
             // Panel refreshes for camera option changes are done by the
             // NeedRefreshOptionsView arm below; the remaining camera events
@@ -433,12 +424,9 @@ impl UiModule for CameraUi {
                 self.handler_live_view_changed();
             }
             Event::NeedRefreshOptionsView => {
-                let options = self.engine.options.read().unwrap();
-                self.show_total_raw_time_impl(&options);
-                drop(options);
                 let state = crate::api::ui_state::camera_panel_state(&self.engine);
                 self.show_calibr_label(&state);
-                self.correct_widgets_props();
+                self.apply_widgets_state(&state);
             }
             _ => {},
         }
@@ -1008,8 +996,6 @@ impl CameraUi {
         calibr.chb_flat.set_active(options.calibr.flat_frame_en);
         calibr.fch_flat.set_filename(&options.calibr.flat_frame_fname);
         calibr.chb_hot_pixels.set_active(options.calibr.hot_pixels);
-
-        calibr.l_hot_px_warn.set_sensitive(options.calibr.hot_pixels);
     }
 
     fn show_ctrl_options(&self, options: &Options) {
@@ -1123,8 +1109,9 @@ impl CameraUi {
     fn handler_delayed_action(&self, action: &DelayedAction) {
         match action {
             DelayedAction::UpdateCamList => {
-                self.update_devices_list();
-                self.correct_widgets_props();
+                let state = crate::api::ui_state::camera_panel_state(&self.engine);
+                self.update_devices_list_from_state(&state);
+                self.apply_widgets_state(&state);
             }
             DelayedAction::StartLiveView => {
                 let live_view_flag = self.engine.options.read().unwrap().cam.live_view;
@@ -1190,6 +1177,15 @@ impl CameraUi {
         widgets.common.cb_cam_list  .set_sensitive(s.common.cb_cam_list_sensitive);
         widgets.common.chb_live_view.set_sensitive(s.common.chb_live_view_sensitive);
         widgets.common.bx_take_shot .set_sensitive(s.common.bx_take_shot_sensitive);
+        if let Some(id) = &s.common.cb_cam_list_active_id
+            && widgets.common.cb_cam_list.active_id().as_deref() != Some(id.as_str())
+        {
+            // `excl` suppresses the notify-driven phantom `select_device_cmd`,
+            // as the removed manual block in CameraDeviceChanged did
+            self.excl.exec(|| {
+                widgets.common.cb_cam_list.set_active_id(Some(id.as_str()));
+            });
+        }
 
         widgets.ctrl.grid         .set_sensitive(s.ctrl.grid_sensitive);
         widgets.ctrl.chb_fan      .set_visible(s.ctrl.chb_fan_visible);
@@ -1220,8 +1216,11 @@ impl CameraUi {
         widgets.calibr.chb_dark.set_sensitive(s.calibr.chb_dark_sensitive);
         widgets.calibr.chb_flat.set_sensitive(s.calibr.chb_flat_sensitive);
         widgets.calibr.fch_flat.set_sensitive(s.calibr.fch_flat_sensitive);
+        widgets.calibr.l_hot_px_warn.set_visible  (s.calibr.l_hot_px_warn_visible);
+        widgets.calibr.l_hot_px_warn.set_sensitive(s.calibr.l_hot_px_warn_sensitive);
 
         widgets.raw.grid           .set_sensitive(s.raw.grid_sensitive);
+        widgets.raw.l_time_info    .set_label(&s.raw.total_raw_time_text);
         widgets.raw.btn_start      .set_label(&s.raw.btn_start_label);
         widgets.raw.chb_save_master.set_sensitive(s.raw.chb_save_master_sensitive);
         widgets.raw.chb_frames_cnt .set_sensitive(s.raw.chb_frames_cnt_sensitive);
@@ -1234,11 +1233,28 @@ impl CameraUi {
         widgets.live_st.chb_frames_cnt .set_sensitive(s.live_st.chb_frames_cnt_sensitive);
         widgets.live_st.spb_frames_cnt .set_sensitive(s.live_st.spb_frames_cnt_sensitive);
         widgets.live_st.fch_path       .set_sensitive(s.live_st.fch_path_sensitive);
+        widgets.live_st.l_no_tracks    .set_visible(s.live_st.l_no_tracks_visible);
 
         widgets.quality.bx.set_sensitive(s.quality.bx_sensitive);
         widgets.quality.spb_max_fwhm.set_sensitive(s.quality.spb_max_fwhm_sensitive);
         widgets.quality.spb_max_oval.set_sensitive(s.quality.spb_max_oval_sensitive);
         widgets.quality.spb_max_temp_diff.set_sensitive(s.quality.spb_max_temp_diff_sensitive);
+
+        widgets.info.l_temp_value.set_label(
+            &s.info.ccd_temp.map(Self::temp_label).unwrap_or_default()
+        );
+        widgets.info.l_coolpwr_value.set_label(
+            &s.info.cooler_pwr.map(Self::pwr_label).unwrap_or_default()
+        );
+    }
+
+    // Shared by the state path and the HAL-event fast paths so the two never diverge
+    fn temp_label(temperature: f64) -> String {
+        format!("T: {:.1}°C", temperature)
+    }
+
+    fn pwr_label(power: f64) -> String {
+        format!("Pwr: {:.1}", power)
     }
 
     fn show_calibr_label(&self, s: &crate::api::ui_state::CameraPanelState) {
@@ -1247,16 +1263,14 @@ impl CameraUi {
         self.widgets.frame.l_calibr.set_label(label);
     }
 
-    fn update_devices_list(&self) {
-        let state = crate::api::ui_state::camera_panel_state(&self.engine);
-        let cur_cam_device = self.engine.options.read().unwrap().cam.device_id.clone();
+    fn update_devices_list_from_state(&self, state: &crate::api::ui_state::CameraPanelState) {
         let cameras_ids_and_names: Vec<_> = state.common.cam_list.iter()
             .map(|i| (i.id.clone(), i.label.clone()))
             .collect();
         fill_devices_list_into_combobox(
             &cameras_ids_and_names,
             &self.widgets.common.cb_cam_list,
-            if !cur_cam_device.is_empty() { Some(cur_cam_device.as_str()) } else { None },
+            state.common.cb_cam_list_active_id.as_deref(),
             |id| {
                 self.engine.exec_command(select_device_cmd(DeviceKind::Camera, id));
             }
@@ -1346,18 +1360,14 @@ impl CameraUi {
     ) {
         let options = self.engine.options.read().unwrap();
         if options.cam.device_id == device_id {
-            self.widgets.info.l_temp_value.set_label(
-                &format!("T: {:.1}°C", temperature)
-            );
+            self.widgets.info.l_temp_value.set_label(&Self::temp_label(temperature));
         }
     }
 
     fn show_coolpwr_value(&self, device_id: &str, pwr: f64) {
         let options = self.engine.options.read().unwrap();
         if options.cam.device_id == device_id {
-            self.widgets.info.l_coolpwr_value.set_label(
-                &format!("Pwr: {:.1}", pwr)
-            );
+            self.widgets.info.l_coolpwr_value.set_label(&Self::pwr_label(pwr));
         }
     }
 
@@ -1381,10 +1391,11 @@ impl CameraUi {
             *state == HalState::Disconnecting ||
             *state == HalState::Disconnected;
 
+        let panel_state = crate::api::ui_state::camera_panel_state(&self.engine);
         if disconnect_event {
-            self.update_devices_list();
+            self.update_devices_list_from_state(&panel_state);
         }
-        self.correct_widgets_props();
+        self.apply_widgets_state(&panel_state);
     }
 
     fn handler_action_start_live_stacking(self: &Rc<Self>) {
@@ -1589,19 +1600,6 @@ impl CameraUi {
 
     fn handler_action_stop_save_raw_frames(&self) {
         self.engine.exec_command(Command::AbortActiveMode);
-    }
-
-    fn show_total_raw_time_impl(&self, options: &Options) {
-        let total_time =
-            options.cam.frame.exposure() *
-            options.raw_frames.frame_cnt as f64;
-        let text = format!(
-            "{:.1}s x {} ~ {}",
-            options.cam.frame.exposure(),
-            options.raw_frames.frame_cnt,
-            seconds_to_total_time_str(total_time, false)
-        );
-        self.widgets.raw.l_time_info.set_label(&text);
     }
 
     fn show_frame_processing_result(&self, result: &FrameProcessNotification) {

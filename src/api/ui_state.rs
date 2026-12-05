@@ -23,7 +23,7 @@ use crate::guiding::external_guider::ExtGuiderState;
 use crate::hal::{Camera, DeviceType, FrameType, HalImpl, HalState, Telescope, TelescopeState};
 use crate::image::cam_db::get_cam_info;
 use crate::image::histogram::HistogramChan;
-use crate::image::info::{FlatInfoChan, LightFrameInfo};
+use crate::image::info::{FlatInfoChan, LightFrameInfo, seconds_to_total_time_str};
 use crate::image::raw::CalibrMethods;
 use crate::image::stars::Stars;
 use crate::options::{Binning, GuidingMode, PreviewSource};
@@ -105,6 +105,7 @@ pub struct CamCommonState {
     pub l_cam_list_sensitive:    bool,
     pub cb_cam_list_sensitive:   bool,
     pub chb_live_view_sensitive: bool,
+    pub cb_cam_list_active_id:   Option<String>,
     // NOTE: cheap local HAL query; keep it here
     pub cam_list:                Vec<IdLabel>,
 }
@@ -153,10 +154,12 @@ pub struct CamFrameState {
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
 pub struct CamCalibrState {
-    pub grid_sensitive:     bool,
-    pub chb_dark_sensitive: bool,
-    pub chb_flat_sensitive: bool,
-    pub fch_flat_sensitive: bool,
+    pub grid_sensitive:          bool,
+    pub chb_dark_sensitive:      bool,
+    pub chb_flat_sensitive:      bool,
+    pub fch_flat_sensitive:      bool,
+    pub l_hot_px_warn_visible:   bool,
+    pub l_hot_px_warn_sensitive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
@@ -166,6 +169,7 @@ pub struct CamRawState {
     pub chb_save_master_sensitive: bool,
     pub chb_frames_cnt_sensitive:  bool,
     pub spb_frames_cnt_sensitive:  bool,
+    pub total_raw_time_text:       String,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
@@ -177,6 +181,7 @@ pub struct CamLiveStState {
     pub chb_frames_cnt_sensitive:  bool,
     pub spb_frames_cnt_sensitive:  bool,
     pub fch_path_sensitive:        bool,
+    pub l_no_tracks_visible:       bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
@@ -200,6 +205,14 @@ pub struct CamActionsState {
     pub load_image:             bool,
 }
 
+/// CCD temperature / cooler power readouts (info panel). `None` renders as
+/// an empty label (today's initial state).
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct CamInfoState {
+    pub ccd_temp:   Option<f64>,
+    pub cooler_pwr: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
 pub struct CameraPanelState {
     pub module_panel_visible: bool,
@@ -211,6 +224,7 @@ pub struct CameraPanelState {
     pub live_st:              CamLiveStState,
     pub quality:              CamQualityState,
     pub actions:              CamActionsState,
+    pub info:                 CamInfoState,
 }
 
 /// Active calibration methods label ("Dark, Flat, Hot pixels", or "---" if none)
@@ -275,17 +289,57 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
 
     let cam_list = device_id_labels(engine, DeviceType::CAMERA);
 
+    // Pure-options inputs, computed before the camera lookup: device selection,
+    // the warning labels and the total-time label must work without a camera
+    let (cb_cam_list_active_id, total_raw_time_text, hot_pixels, l_no_tracks_visible) = {
+        let options = engine.options.read().unwrap();
+        let device_id = options.cam.device_id.as_str();
+        let exposure = options.cam.frame.exposure();
+        let frame_cnt = options.raw_frames.frame_cnt;
+        (
+            if device_id.is_empty() { None } else { Some(device_id.to_string()) },
+            format!(
+                "{:.1}s x {} ~ {}",
+                exposure,
+                frame_cnt,
+                seconds_to_total_time_str(exposure * frame_cnt as f64, false)
+            ),
+            options.calibr.hot_pixels,
+            options.live.remove_tracks,
+        )
+    };
+
     let Some(camera) = engine.cur_devices.camera() else {
         // Only device selection stays usable; picking a camera starts its connection
         return CameraPanelState {
             common: CamCommonState {
                 l_cam_list_sensitive:  waiting,
                 cb_cam_list_sensitive: waiting,
+                cb_cam_list_active_id,
                 cam_list,
+                ..Default::default()
+            },
+            calibr: CamCalibrState {
+                l_hot_px_warn_visible:   hot_pixels,
+                l_hot_px_warn_sensitive: hot_pixels,
+                ..Default::default()
+            },
+            raw: CamRawState {
+                total_raw_time_text,
+                ..Default::default()
+            },
+            live_st: CamLiveStState {
+                l_no_tracks_visible,
                 ..Default::default()
             },
             ..Default::default()
         };
+    };
+
+    // Info readouts: engine-side cache of the last HAL event payloads
+    let info = CamInfoState {
+        ccd_temp:   engine.cur_devices.cam_ccd_temp(),
+        cooler_pwr: engine.cur_devices.cam_cooler_pwr(),
     };
 
     // Exposure
@@ -405,6 +459,7 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
             l_cam_list_sensitive:    waiting,
             cb_cam_list_sensitive:   waiting,
             chb_live_view_sensitive: (exposure_supported && liveview_active) || can_change_mode,
+            cb_cam_list_active_id,
             cam_list,
         },
         ctrl: CamCtrlState {
@@ -443,10 +498,12 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
             calibr_label,
         },
         calibr: CamCalibrState {
-            grid_sensitive:     cam_active,
-            chb_dark_sensitive: can_change_cal_ops,
-            chb_flat_sensitive: can_change_cal_ops,
-            fch_flat_sensitive: can_change_cal_ops,
+            grid_sensitive:          cam_active,
+            chb_dark_sensitive:      can_change_cal_ops,
+            chb_flat_sensitive:      can_change_cal_ops,
+            fch_flat_sensitive:      can_change_cal_ops,
+            l_hot_px_warn_visible:   hot_pixels,
+            l_hot_px_warn_sensitive: hot_pixels,
         },
         raw: CamRawState {
             grid_sensitive:            cam_active,
@@ -454,6 +511,7 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
             chb_save_master_sensitive: can_change_cal_ops && (frame_mode_is_flat || frame_mode_is_dark) && !saving_frames,
             chb_frames_cnt_sensitive:  !saving_frames && can_change_mode,
             spb_frames_cnt_sensitive:  !saving_frames && can_change_mode,
+            total_raw_time_text,
         },
         live_st: CamLiveStState {
             grid_sensitive:            cam_active,
@@ -463,6 +521,7 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
             chb_frames_cnt_sensitive:  can_change_live_stacking_opts,
             spb_frames_cnt_sensitive:  can_change_live_stacking_opts,
             fch_path_sensitive:        can_change_live_stacking_opts,
+            l_no_tracks_visible,
         },
         quality: CamQualityState {
             bx_sensitive:                cam_active,
@@ -481,6 +540,7 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
             continue_live_stacking: livestacking_paused && can_change_mode,
             load_image:             waiting,
         },
+        info,
     }
 }
 
@@ -1594,14 +1654,27 @@ mod tests {
         assert!(cam.common.cb_cam_list_sensitive);
         assert!(cam.common.l_cam_list_sensitive);
         assert!(!cam.common.bx_take_shot_sensitive);
+        assert!(cam.common.cb_cam_list_active_id.is_none());
         assert!(!cam.module_panel_visible);
         assert_eq!(cam.ctrl, CamCtrlState::default());
         assert_eq!(cam.frame, CamFrameState::default());
-        assert_eq!(cam.calibr, CamCalibrState::default());
-        assert_eq!(cam.raw, CamRawState::default());
+        // Warn-label props follow the options (hot_pixels defaults to true)
+        assert!(cam.calibr.l_hot_px_warn_visible);
+        assert!(cam.calibr.l_hot_px_warn_sensitive);
+        assert_eq!(
+            CamCalibrState { l_hot_px_warn_visible: false, l_hot_px_warn_sensitive: false, ..cam.calibr },
+            CamCalibrState::default()
+        );
+        // `total_raw_time_text` is options-derived, so exclude it from the check
+        assert_eq!(
+            CamRawState { total_raw_time_text: String::new(), ..cam.raw },
+            CamRawState::default()
+        );
+        assert!(!cam.live_st.l_no_tracks_visible);
         assert_eq!(cam.live_st, CamLiveStState::default());
         assert_eq!(cam.quality, CamQualityState::default());
         assert_eq!(cam.actions, CamActionsState::default());
+        assert_eq!(cam.info, CamInfoState::default());
         assert!(cam.ctrl.heater_list.is_empty());
         assert!(cam.ctrl.conv_gain_list.is_empty());
         assert!(cam.frame.bin_list.is_empty());
@@ -1667,6 +1740,47 @@ mod tests {
         assert!(preview.hist_stats.b.is_none());
         assert!(preview.hist_stats.l.is_none());
         assert!(preview.overlay_top.is_none());
+    }
+
+    #[test]
+    fn camera_panel_state_cam_list_active_id_follows_option() {
+        let engine = Engine::new();
+        engine.options.write().unwrap().cam.device_id = "dev1".into();
+        let state = camera_panel_state(&engine);
+        assert_eq!(state.common.cb_cam_list_active_id, Some("dev1".to_string()));
+    }
+
+    #[test]
+    fn camera_panel_state_warn_labels_follow_options() {
+        let engine = Engine::new();
+        {
+            let mut options = engine.options.write().unwrap();
+            options.calibr.hot_pixels = false;
+            options.live.remove_tracks = true;
+        }
+        let state = camera_panel_state(&engine);
+        assert!(!state.calibr.l_hot_px_warn_visible);
+        assert!(!state.calibr.l_hot_px_warn_sensitive);
+        assert!(state.live_st.l_no_tracks_visible);
+    }
+
+    #[test]
+    fn camera_panel_state_total_raw_time_follows_options() {
+        let engine = Engine::new();
+        let exposure = {
+            let mut options = engine.options.write().unwrap();
+            options.cam.frame.set_exposure(3.5);
+            options.raw_frames.frame_cnt = 7;
+            options.cam.frame.exposure()
+        };
+        let state = camera_panel_state(&engine);
+        let expected = format!(
+            "{:.1}s x {} ~ {}",
+            exposure,
+            7,
+            seconds_to_total_time_str(exposure * 7.0, false)
+        );
+        assert_eq!(state.raw.total_raw_time_text, expected);
     }
 
     #[test]

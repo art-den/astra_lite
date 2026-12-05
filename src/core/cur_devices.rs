@@ -11,11 +11,21 @@ struct CurDevicesData {
     filter_wheel: Option<Arc<dyn FilterWheel + Send + Sync>>,
 }
 
+/// Last CCD temperature / cooler power pushed by HAL events for the selected
+/// camera; cached server-side so panel state can render the info readouts
+/// without waiting for the next event. Reset on camera device change.
+#[derive(Default)]
+struct CamReadouts {
+    ccd_temp:   Option<f64>,
+    cooler_pwr: Option<f64>,
+}
+
 pub struct CurDevices {
-    data:     Mutex<CurDevicesData>,
-    hal:      Arc<Hal>,
-    options:  Arc<RwLock<Options>>,
-    events:   Arc<EventHandlers>,
+    data:         Mutex<CurDevicesData>,
+    hal:          Arc<Hal>,
+    options:      Arc<RwLock<Options>>,
+    events:       Arc<EventHandlers>,
+    cam_readouts: RwLock<CamReadouts>,
 }
 
 impl CurDevices {
@@ -25,10 +35,11 @@ impl CurDevices {
         events:  &Arc<EventHandlers>
     ) -> Arc::<Self> {
         let result = Arc::new(Self {
-            data:    Mutex::new(CurDevicesData::default()),
-            hal:     Arc::clone(hal),
-            options: Arc::clone(options),
-            events:  Arc::clone(events),
+            data:         Mutex::new(CurDevicesData::default()),
+            hal:          Arc::clone(hal),
+            options:      Arc::clone(options),
+            events:       Arc::clone(events),
+            cam_readouts: RwLock::new(CamReadouts::default()),
         });
 
         let self_ = Arc::downgrade(&result);
@@ -167,6 +178,34 @@ impl CurDevices {
         Ok(Arc::clone(camera))
     }
 
+    /// Cache the CCD temperature from a HAL event; events from cameras that
+    /// are not selected are ignored
+    pub fn cache_cam_ccd_temp(&self, device_id: &str, temperature: f64) {
+        // The guard spans check and write: a camera switch (which resets the
+        // cache) must not interleave between them
+        let options = self.options.read().unwrap();
+        if options.cam.device_id == device_id {
+            self.cam_readouts.write().unwrap().ccd_temp = Some(temperature);
+        }
+    }
+
+    /// Cache the cooler power from a HAL event; events from cameras that
+    /// are not selected are ignored
+    pub fn cache_cam_cooler_pwr(&self, device_id: &str, power: f64) {
+        let options = self.options.read().unwrap();
+        if options.cam.device_id == device_id {
+            self.cam_readouts.write().unwrap().cooler_pwr = Some(power);
+        }
+    }
+
+    pub fn cam_ccd_temp(&self) -> Option<f64> {
+        self.cam_readouts.read().unwrap().ccd_temp
+    }
+
+    pub fn cam_cooler_pwr(&self) -> Option<f64> {
+        self.cam_readouts.read().unwrap().cooler_pwr
+    }
+
     pub fn change_camera(self: &Arc<Self>, new_camera_id: &str) {
         self.change_camera_impl(new_camera_id, false);
     }
@@ -212,6 +251,9 @@ impl CurDevices {
 
         options.cam.device_id = new_camera_id.to_string();
         drop(options);
+
+        // The readouts belong to the previous camera
+        *self.cam_readouts.write().unwrap() = CamReadouts::default();
 
         // Take the previous handle so it can be deactivated without any locks held
         let prev_camera = self.data.lock().unwrap().camera.take();
@@ -405,5 +447,32 @@ impl CurDevices {
         self.events.send(
             Event::FilterWheelDeviceChanged(new_filter_wheel_id.to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::engine::Engine;
+
+    #[test]
+    fn cam_readouts_cache_filters_and_resets_on_camera_change() {
+        let engine = Engine::new();
+
+        // Events from cameras that are not selected are ignored
+        engine.cur_devices.cache_cam_ccd_temp("other", 10.0);
+        engine.cur_devices.cache_cam_cooler_pwr("other", 99.0);
+        assert!(engine.cur_devices.cam_ccd_temp().is_none());
+        assert!(engine.cur_devices.cam_cooler_pwr().is_none());
+
+        engine.options.write().unwrap().cam.device_id = "dev1".into();
+        engine.cur_devices.cache_cam_ccd_temp("dev1", 20.0);
+        engine.cur_devices.cache_cam_cooler_pwr("dev1", 55.0);
+        assert_eq!(engine.cur_devices.cam_ccd_temp(), Some(20.0));
+        assert_eq!(engine.cur_devices.cam_cooler_pwr(), Some(55.0));
+
+        // Switching the camera resets the previous camera's readouts
+        engine.cur_devices.change_camera("dev2");
+        assert!(engine.cur_devices.cam_ccd_temp().is_none());
+        assert!(engine.cur_devices.cam_cooler_pwr().is_none());
     }
 }
