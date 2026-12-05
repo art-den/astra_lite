@@ -696,6 +696,20 @@ pub fn polar_align_panel_state(engine: &Arc<Engine>) -> PolarAlignPanelState {
 // ---------------------------------------------------------------------------
 // Focuser
 
+/// NOTE: deliberate deviation from the `HalConnState` precedent: this enum mixes
+/// the three real `hal::FocuserState` variants with two pseudo-states — `Hidden`
+/// (device presence; also the panel presence gate) and `Disabled` (state() query
+/// failure) — so the mapping is inline in the builder and no `From` impl exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize)]
+pub enum FocuserDevState {
+    #[default]
+    Hidden,    // no focuser in cur_devices: label cleared
+    Disabled,  // device present, state() failed
+    Stopped,
+    Moving,    // warn color
+    Error,     // err color
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
 pub struct FocuserActionsState {
     pub manual_focus:      bool,
@@ -713,6 +727,11 @@ pub struct FocuserPanelState {
     pub cb_list_sensitive:      bool,
     pub bx_ctrl_btns_sensitive: bool,
     pub spb_exp_range:          Option<SpinRange>,
+    pub cb_list_active_id:      Option<String>,
+    pub abs_position:           Option<f64>,
+    pub spb_val_range:          Option<SpinRange>,
+    pub temperature:            Option<f64>,
+    pub info_state:             FocuserDevState,
     pub actions:                FocuserActionsState,
     // NOTE: cheap local HAL query; keep it here
     pub focuser_list:           Vec<IdLabel>,
@@ -729,22 +748,47 @@ pub fn focuser_panel_state(engine: &Engine) -> FocuserPanelState {
     let focusing = mode_kind == ModeKind::Focusing;
     let can_change_mode = waiting || live_view || single_shot;
 
-    let device_enabled = engine.cur_devices.focuser()
+    let focuser = engine.cur_devices.focuser();
+    let device_enabled = focuser.as_ref()
         .and_then(|f| f.is_active().ok())
         .unwrap_or(false);
 
-    let (on_temp_change, on_fwhm_change, periodically) = {
+    let (on_temp_change, on_fwhm_change, periodically, focuser_device) = {
         let options = engine.options.read().unwrap();
         (
             options.focuser.on_temp_change,
             options.focuser.on_fwhm_change,
             options.focuser.periodically,
+            options.focuser.device.clone(),
         )
     };
+    let cb_list_active_id =
+        if focuser_device.is_empty() { None } else { Some(focuser_device) };
 
     let spb_exp_range = aux_exp_spin_range(engine.cur_devices.camera().as_deref());
 
     let focuser_list = device_id_labels(engine, DeviceType::FOCUSER);
+
+    // NOTE: silent `.ok()` (not `hal_or_report`) to preserve today's behavior:
+    // these per-event cached getters are never error-reported.
+    let abs_position = focuser.as_ref().and_then(|f| f.abs_position().ok());
+    let temperature = focuser.as_ref().and_then(|f| f.temperature().ok());
+    let spb_val_range = focuser.as_ref()
+        .and_then(|f| f.abs_position_range().ok())
+        .map(|range| {
+            let len = range.end() - range.start();
+            let step = if len >= 100_000.0 { 100.0 } else if len >= 10_000.0 { 10.0 } else { 1.0 };
+            SpinRange::from_range(range, 0, Some(step))
+        });
+    let info_state = match &focuser {
+        None => FocuserDevState::Hidden,
+        Some(f) => match f.state().ok() {
+            None => FocuserDevState::Disabled,
+            Some(crate::hal::FocuserState::Stopped) => FocuserDevState::Stopped,
+            Some(crate::hal::FocuserState::Moving)  => FocuserDevState::Moving,
+            Some(crate::hal::FocuserState::Error)   => FocuserDevState::Error,
+        },
+    };
 
     FocuserPanelState {
         module_panel_visible:   device_enabled,
@@ -756,6 +800,11 @@ pub fn focuser_panel_state(engine: &Engine) -> FocuserPanelState {
         cb_list_sensitive:      !focusing,
         bx_ctrl_btns_sensitive: !focusing,
         spb_exp_range,
+        cb_list_active_id,
+        abs_position,
+        spb_val_range,
+        temperature,
+        info_state,
         focuser_list,
         actions: FocuserActionsState {
             manual_focus:      !focusing && can_change_mode,
@@ -1140,6 +1189,11 @@ mod tests {
         let focuser = focuser_panel_state(&engine);
         assert!(!focuser.module_panel_visible);
         assert!(focuser.spb_exp_range.is_none());
+        assert!(focuser.cb_list_active_id.is_none());
+        assert!(focuser.abs_position.is_none());
+        assert!(focuser.spb_val_range.is_none());
+        assert!(focuser.temperature.is_none());
+        assert_eq!(focuser.info_state, FocuserDevState::Hidden);
 
         let guiding = guiding_panel_state(&engine);
         assert!(!guiding.module_panel_visible);
@@ -1187,11 +1241,13 @@ mod tests {
             let mut options = engine.options.write().unwrap();
             options.focuser.on_temp_change = true;
             options.focuser.periodically = true;
+            options.focuser.device = "dev1".into();
         }
         let state = focuser_panel_state(&engine);
         assert!(state.spb_temp_sensitive);
         assert!(!state.cb_fwhm_sensitive);
         assert!(state.cb_period_sensitive);
+        assert_eq!(state.cb_list_active_id, Some("dev1".to_string()));
     }
 
     #[test]

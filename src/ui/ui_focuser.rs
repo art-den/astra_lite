@@ -3,8 +3,9 @@ use gtk::{glib, gdk, prelude::*, glib::clone};
 use macros::FromBuilder;
 
 use crate::{
+    api::ui_state::{FocuserDevState, FocuserPanelState},
     core::{commands::{Command, DeviceCommand, DeviceKind, ModeStart, select_device_cmd}, engine::Engine, events::*, mode_focusing::*},
-    hal::{DeviceType, FocuserState, HalState, events::HalEvent},
+    hal::{DeviceType, HalState, events::HalEvent},
     options::*,
     ui::plots::*,
     utils::math::{cmp_f64, linear_interpolate},
@@ -108,7 +109,7 @@ struct FocuserUi {
     starting_temp:   Cell<Option<f64>>,
     step:            Cell<i32>,
     step_large:      Cell<i32>,
-    prev_pos_state:  Cell<Option<FocuserState>>,
+    prev_pos_state:  Cell<Option<FocuserDevState>>,
 }
 
 #[derive(Hash, Eq, PartialEq)]
@@ -215,12 +216,8 @@ impl UiModule for FocuserUi {
                     }
                 }
             }
-            Event::FocuserDeviceChanged(new_device_name) => {
-                if self.widgets.cb_list.active_id().as_deref() != Some(new_device_name.as_str()) {
-                    self.excl.exec(|| {
-                        self.widgets.cb_list.set_active_id(Some(new_device_name.as_str()));
-                    });
-                }
+            Event::FocuserDeviceChanged(_) => {
+                // The active id is applied by the scheduled CorrectWidgetProps action
                 self.delayed_actions.schedule(DelayedAction::InitAndShowFocuserValue(None));
                 self.delayed_actions.schedule(DelayedAction::CorrectWidgetProps);
                 self.delayed_actions.schedule(DelayedAction::ShowCurFocuserTemperature(None));
@@ -252,9 +249,11 @@ impl UiModule for FocuserUi {
                 }
             }
             HalEvent::FocuserStateChanged { device_id, .. } => {
-                let options = self.engine.options.read().unwrap();
-                if **device_id == options.focuser.device {
-                    self.show_info();
+                let cur_device = self.engine.options.read().unwrap()
+                    .focuser.device.clone();   // guard dropped at end of statement
+                if **device_id == cur_device {
+                    let s = crate::api::ui_state::focuser_panel_state(&self.engine);
+                    self.show_info(&s);
                 }
             }
             HalEvent::FocuserAbsValueCanBeControlled { device_id, abs_value } => {
@@ -460,7 +459,7 @@ impl FocuserUi {
     fn correct_widgets_props(&self) {
         let state = crate::api::ui_state::focuser_panel_state(&self.engine);
         self.apply_widgets_state(&state);
-        self.show_info();
+        self.show_info(&state);
     }
 
     fn apply_widgets_state(&self, s: &crate::api::ui_state::FocuserPanelState) {
@@ -480,57 +479,61 @@ impl FocuserUi {
         ]);
 
         self.main_ui.set_module_panel_visible(self.info_widgets.bx.upcast_ref(), s.module_panel_visible);
+
+        if let Some(id) = &s.cb_list_active_id
+            && self.widgets.cb_list.active_id().as_deref() != Some(id.as_str())
+        {
+            self.widgets.cb_list.set_active_id(Some(id.as_str()));
+        }
     }
 
     fn update_devices_list(&self) {
         let state = crate::api::ui_state::focuser_panel_state(&self.engine);
-        let cur_focuser = self.engine.options.read().unwrap().focuser.device.clone();
         let focusers_ids_and_names: Vec<_> = state.focuser_list.iter()
             .map(|i| (i.id.clone(), i.label.clone()))
             .collect();
         fill_devices_list_into_combobox(
             &focusers_ids_and_names,
             &self.widgets.cb_list,
-            if !cur_focuser.is_empty() { Some(cur_focuser.as_str()) } else { None },
+            state.cb_list_active_id.as_deref(),
             |id| {
                 self.engine.exec_command(select_device_cmd(DeviceKind::Focuser, id));
             }
         );
     }
 
-    fn show_cur_focuser_value(&self, value: Option<i32>, force_configure_widget: bool) {
-        let mut ok = false;
-        if let Some(focuser) = self.engine.cur_devices.focuser() {
-            let abs_position = value.unwrap_or_else(|| focuser.abs_position().unwrap_or(0.0) as i32 );
-            if force_configure_widget || self.widgets.spb_val.value() == 0.0 {
-                if let Ok(range) = focuser.abs_position_range() {
-                    self.widgets.spb_val.set_range(*range.start(), *range.end());
-                    self.widgets.spb_val.set_digits(0);
-                    let len = range.end() - range.start();
-                    let step = if len >= 100_000.0 {
-                        100
-                    } else if len >= 10_000.0 {
-                        10
-                    } else {
-                        1
-                    };
-                    let large_step = step * 10;
-                    self.step.set(step);
-                    self.step_large.set(large_step);
-                    self.widgets.spb_val.set_increments(step as f64, large_step as f64);
-                    self.widgets.spb_val.set_tooltip_text(Some(&format!("{} .. {}", range.start(), range.end())));
-                    self.widgets.btn_dec_large.set_tooltip_text(Some(&format!("- {}", large_step)));
-                    self.widgets.btn_dec.set_tooltip_text(Some(&format!("- {}", step)));
-                    self.widgets.btn_inc.set_tooltip_text(Some(&format!("+ {}", step)));
-                    self.widgets.btn_inc_large.set_tooltip_text(Some(&format!("+ {}", large_step)));
-                }
-                self.excl.exec(|| {
-                    self.widgets.spb_val.set_value(abs_position as f64);
-                    ok = true;
-                });
-            }
-            self.widgets.l_value.set_label(&abs_position.to_string());
+    fn show_cur_focuser_value(
+        &self,
+        s:                      &FocuserPanelState,
+        value:                  Option<i32>,
+        force_configure_widget: bool,
+    ) {
+        if s.info_state == FocuserDevState::Hidden {
+            return;
         }
+        let mut ok = false;
+        let abs_position = value.unwrap_or_else(|| s.abs_position.unwrap_or(0.0) as i32);
+        if force_configure_widget || self.widgets.spb_val.value() == 0.0 {
+            if let Some(r) = &s.spb_val_range {
+                self.widgets.spb_val.set_range(r.start, r.end);
+                self.widgets.spb_val.set_digits(r.digits);
+                let step = r.step.unwrap_or(1.0) as i32;
+                let large_step = step * 10;
+                self.step.set(step);
+                self.step_large.set(large_step);
+                self.widgets.spb_val.set_increments(step as f64, large_step as f64);
+                self.widgets.spb_val.set_tooltip_text(Some(&format!("{} .. {}", r.start, r.end)));
+                self.widgets.btn_dec_large.set_tooltip_text(Some(&format!("- {}", large_step)));
+                self.widgets.btn_dec.set_tooltip_text(Some(&format!("- {}", step)));
+                self.widgets.btn_inc.set_tooltip_text(Some(&format!("+ {}", step)));
+                self.widgets.btn_inc_large.set_tooltip_text(Some(&format!("+ {}", large_step)));
+            }
+            self.excl.exec(|| {
+                self.widgets.spb_val.set_value(abs_position as f64);
+                ok = true;
+            });
+        }
+        self.widgets.l_value.set_label(&abs_position.to_string());
     }
 
     fn update_focuser_position_after_focusing(&self, pos: f64) {
@@ -540,31 +543,31 @@ impl FocuserUi {
     }
 
     fn handler_delayed_action(&self, action: &DelayedAction) {
+        let s = crate::api::ui_state::focuser_panel_state(&self.engine);
         match action {
             DelayedAction::InitAndShowFocuserValue(value) => {
-                self.show_cur_focuser_value(*value, true);
+                self.show_cur_focuser_value(&s, *value, true);
             }
             DelayedAction::ShowFocuserValue(value) => {
-                self.show_cur_focuser_value(*value, false);
+                self.show_cur_focuser_value(&s, *value, false);
             }
             DelayedAction::ShowCurFocuserTemperature(value_x10) => {
-                self.show_focuser_temperature(*value_x10);
+                self.show_focuser_temperature(&s, *value_x10);
             }
             DelayedAction::CorrectWidgetProps => {
-                self.correct_widgets_props();
-                self.show_info();
+                self.apply_widgets_state(&s);
+                self.show_info(&s);
+                // Second call: preserves the legacy double-show_info sequence,
+                // whose unchanged-state call clears the label (show_info quirk)
+                self.show_info(&s);
             }
         }
     }
 
-    fn show_focuser_temperature(&self, value_x10: Option<i32>) {
+    fn show_focuser_temperature(&self, s: &FocuserPanelState, value_x10: Option<i32>) {
         let temperature = value_x10
             .map(|v| v as f64 / 10.0)
-            .unwrap_or_else(|| {
-                self.engine.cur_devices.focuser()
-                    .and_then(|f| f.temperature().ok())
-                    .unwrap_or(f64::NAN)
-            });
+            .unwrap_or_else(|| s.temperature.unwrap_or(f64::NAN));
         let temp_str =
             if !temperature.is_nan() { &format!("{:.1}°", temperature) } else { "---" };
         self.widgets.l_temp.set_label(temp_str);
@@ -691,35 +694,37 @@ impl FocuserUi {
         self.engine.exec_command(Command::Device(DeviceCommand::FocuserMoveRelative { offset }));
     }
 
-    fn show_info(&self) {
-        let mut info_shown = false;
-        if let Some(focuser) = self.engine.cur_devices.focuser() {
-            let focuser_state = focuser.state().ok();
-            enum InfoState { Work, Err }
-
-            if self.prev_pos_state.get() != focuser_state {
-                self.prev_pos_state.set(focuser_state);
-                let (text, info_state) = match focuser_state {
-                    Some(FocuserState::Stopped) => ("Stopped", None),
-                    Some(FocuserState::Error)   => ("Error", Some(InfoState::Err)),
-                    Some(FocuserState::Moving)  => ("Moving", Some(InfoState::Work)),
-                    None                        => ("Disabled", None),
-                };
-
-                let mut text = format!("<b>{}</b>", text);
-                match info_state {
-                    Some(InfoState::Err) =>
-                        text = format!("<span foreground='{}'>{}</span>", get_err_color_str(), text),
-                    Some(InfoState::Work) =>
-                        text = format!("<span foreground='{}'>{}</span>", get_warn_color_str(), text),
-                    _ => {},
-                }
-
-                self.info_widgets.l_state.set_label(&text);
-                info_shown = true;
-            }
+    fn show_info(&self, s: &FocuserPanelState) {
+        if s.info_state == FocuserDevState::Hidden {
+            // As today: label cleared, prev_pos_state deliberately left untouched
+            // (old code does not reset it in the no-device branch)
+            self.info_widgets.l_state.set_label("");
+            return;
         }
-        if !info_shown {
+        let st = Some(s.info_state);   // Stopped | Moving | Error | Disabled
+        if self.prev_pos_state.get() != st {
+            enum InfoState { Work, Err }
+            self.prev_pos_state.set(st);
+            let (text, info_state) = match s.info_state {
+                FocuserDevState::Stopped  => ("Stopped", None),
+                FocuserDevState::Error    => ("Error", Some(InfoState::Err)),
+                FocuserDevState::Moving   => ("Moving", Some(InfoState::Work)),
+                FocuserDevState::Disabled => ("Disabled", None),
+                FocuserDevState::Hidden   => unreachable!(), // handled by the early return above
+            };
+
+            let mut text = format!("<b>{}</b>", text);
+            match info_state {
+                Some(InfoState::Err) =>
+                    text = format!("<span foreground='{}'>{}</span>", get_err_color_str(), text),
+                Some(InfoState::Work) =>
+                    text = format!("<span foreground='{}'>{}</span>", get_warn_color_str(), text),
+                _ => {},
+            }
+
+            self.info_widgets.l_state.set_label(&text);
+        } else {
+            // Preserved legacy quirk: a call without a state change clears the label
             self.info_widgets.l_state.set_label("");
         }
     }
