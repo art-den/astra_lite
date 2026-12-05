@@ -11,6 +11,7 @@ use gtk::{prelude::*, glib, glib::clone, cairo};
 use macros::FromBuilder;
 use serde::{Serialize, Deserialize};
 use crate::{
+    api::ui_state::ProgressState,
     core::{commands::Command, engine::*, events::*}, hal::events::HalEvent, options::*, utils::io_utils::*,
 };
 use super::{gtk_utils::*, module::*, utils::*};
@@ -252,7 +253,7 @@ pub struct MainUi {
     options:        Arc<RwLock<Options>>,
     modules:        RefCell<UiModules>,
     ui_options:     RefCell<UiOptions>,
-    progress:       RefCell<Option<Progress>>,
+    progress:       RefCell<Option<ProgressState>>,
     engine:         Arc<Engine>,
     close_win_flag: Cell<bool>,
     prev_tab_page:  Cell<TabPage>,
@@ -620,14 +621,8 @@ impl MainUi {
                     err
                 );
             }
-            Event::ModeChanged => {
+            Event::ModeChanged | Event::Progress(_, _) => {
                 self.correct_widgets_props();
-                self.show_mode_caption();
-            },
-            Event::Progress(progress, _) => {
-                *self.progress.borrow_mut() = progress.clone();
-                self.widgets.da_progress.queue_draw();
-                self.show_mode_caption();
             },
             // Panels that refresh themselves on any applied option change
             // do so in their own `on_event`.
@@ -726,23 +721,9 @@ impl MainUi {
             ("stop",     s.actions.stop),
             ("continue", s.actions.continue_),
         ]);
-    }
-
-    fn show_mode_caption(&self) {
-        let modes = self.engine.modes();
-        let is_cur_mode_active = modes.active.kind() != ModeKind::Waiting;
-        let mut caption = String::new();
-        if let (false, Some(finished)) = (is_cur_mode_active, &modes.finished) {
-            caption += &(finished.progress_string() + " (finished)");
-        } else {
-            caption += &modes.active.progress_string();
-            if let Some(aborted) = &modes.aborted {
-                caption += " + ";
-                caption += &aborted.progress_string();
-                caption += " (aborted)";
-            }
-        }
-        self.widgets.lbl_cur_action.set_text(&caption);
+        self.widgets.lbl_cur_action.set_text(&s.cur_action_caption);
+        *self.progress.borrow_mut() = s.progress.clone();
+        self.widgets.da_progress.queue_draw();
     }
 
     fn handler_action_stop(&self) {

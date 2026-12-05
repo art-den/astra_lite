@@ -480,6 +480,13 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
 // ---------------------------------------------------------------------------
 // Main
 
+/// Progress bar data (mirrors `core::events::Progress`, serializable).
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct ProgressState {
+    pub cur:   usize,
+    pub total: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
 pub struct MainActionsState {
     pub stop:      bool,
@@ -488,7 +495,9 @@ pub struct MainActionsState {
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
 pub struct MainPanelState {
-    pub actions: MainActionsState,
+    pub actions:            MainActionsState,
+    pub cur_action_caption: String,
+    pub progress:           Option<ProgressState>,
 }
 
 pub fn main_panel_state(engine: &Engine) -> MainPanelState {
@@ -497,11 +506,34 @@ pub fn main_panel_state(engine: &Engine) -> MainPanelState {
         .as_ref()
         .map(|m| m.can_be_continued_after_stop())
         .unwrap_or(false);
+    let is_mode_running = modes.active.kind() != ModeKind::Waiting;
+    let cur_action_caption = match (&modes.finished, is_mode_running) {
+        (Some(finished), false) => format!("{} (finished)", finished.progress_string()),
+        _ => {
+            let mut caption = modes.active.progress_string();
+            if let Some(aborted) = &modes.aborted {
+                caption += " + ";
+                caption += &aborted.progress_string();
+                caption += " (aborted)";
+            }
+            caption
+        }
+    };
+    // Abort sends no Progress event; active preferred over finished for previous-mode restore
+    let progress = if is_mode_running {
+        modes.active.progress()
+    } else {
+        modes.finished.as_ref()
+            .and_then(|m| m.progress())
+            .or_else(|| modes.aborted.as_ref().and_then(|m| m.progress()))
+    };
     MainPanelState {
         actions: MainActionsState {
             stop:      modes.active.can_be_stopped(),
             continue_: can_be_continued,
         },
+        cur_action_caption,
+        progress: progress.map(|p| ProgressState { cur: p.cur, total: p.total }),
     }
 }
 
@@ -1294,7 +1326,16 @@ mod tests {
     #[test]
     fn main_panel_state_waiting_mode() {
         let engine = Engine::new();
-        assert_eq!(main_panel_state(&engine), MainPanelState::default());
+        let state = main_panel_state(&engine);
+        assert_eq!(state.actions, MainActionsState::default());
+        assert_eq!(state.cur_action_caption, "Waiting...");
+        assert!(state.progress.is_none());
+    }
+
+    #[test]
+    fn main_panel_state_is_deterministic() {
+        let engine = Engine::new();
+        assert_eq!(main_panel_state(&engine), main_panel_state(&engine));
     }
 
     #[test]
