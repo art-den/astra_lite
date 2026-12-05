@@ -46,6 +46,7 @@ pub struct ExternalGuiderCtrl {
     phd2:          Arc<phd2::Connection>,
     ext_guider:    Mutex<Option<Arc<dyn ExternalGuider + Send + Sync>>>,
     event_handler: Mutex<Option<ExtGuiderEventFn>>,
+    last_err:      Mutex<Option<String>>,
 }
 
 impl ExternalGuiderCtrl {
@@ -54,6 +55,7 @@ impl ExternalGuiderCtrl {
             phd2:          Arc::new(phd2::Connection::new()),
             ext_guider:    Mutex::new(None),
             event_handler: Mutex::new(None),
+            last_err:      Mutex::new(None),
         })
     }
 
@@ -72,6 +74,10 @@ impl ExternalGuiderCtrl {
     pub fn state(&self) -> Option<ExtGuiderState> {
         let ext_guider = self.ext_guider.lock().unwrap();
         ext_guider.as_ref().map(|g| g.state())
+    }
+
+    pub fn last_err(&self) -> Option<String> {
+        self.last_err.lock().unwrap().clone()
     }
 
     pub fn create_and_connect(self: &Arc<Self>, guider: ExtGuiderType) -> eyre::Result<()> {
@@ -99,6 +105,15 @@ impl ExternalGuiderCtrl {
         let self_ = Arc::clone(self);
         guider.connect_events_handler(Box::new(move |event| {
             log::info!("External guider event = {:?}", event);
+            // Scoped: the handler call below takes modes.write(), never hold this lock across it
+            {
+                let mut last_err = self_.last_err.lock().unwrap();
+                *last_err = match &event {
+                    ExtGuiderEvent::Error(err) |
+                    ExtGuiderEvent::DitheringFinishedWithErr(err) => Some(err.clone()),
+                    _ => None,
+                };
+            }
             let mut events_handler = self_.event_handler.lock().unwrap();
             if let Some(events_handler) = &mut *events_handler {
                 events_handler(event);

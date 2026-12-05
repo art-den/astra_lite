@@ -18,6 +18,7 @@ use crate::core::engine::{Engine, ModeKind};
 use crate::core::events::Event;
 use crate::core::mode_polar_align::{PolarAlignCommand, PolarAlignState};
 use crate::core::utils::{FileNameArg, FileNameUtils};
+use crate::guiding::external_guider::ExtGuiderState;
 use crate::hal::{Camera, DeviceType, FrameType, HalImpl, HalState, Telescope};
 use crate::image::raw::CalibrMethods;
 use crate::options::{Binning, GuidingMode, PreviewSource};
@@ -816,6 +817,68 @@ pub fn focuser_panel_state(engine: &Engine) -> FocuserPanelState {
 // ---------------------------------------------------------------------------
 // Guiding
 
+/// Info-panel label color severity; theme-dependent hexes stay in GTK
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub enum ExtGuiderSeverity {
+    #[default]
+    Neutral,
+    Ok,
+    Warn,
+    Err,
+}
+
+/// Serializable mirror of the external guider (PHD2) status
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub enum ExtGuiderStatus {
+    #[default]
+    Disconnected,
+    Stopped,
+    Calibrating,
+    Guiding,
+    Paused,
+    Looping,
+    Other,
+    Error(String),
+}
+
+impl From<ExtGuiderState> for ExtGuiderStatus {
+    fn from(s: ExtGuiderState) -> Self {
+        match s {
+            ExtGuiderState::Stopped     => Self::Stopped,
+            ExtGuiderState::Calibrating => Self::Calibrating,
+            ExtGuiderState::Guiding     => Self::Guiding,
+            ExtGuiderState::Paused      => Self::Paused,
+            ExtGuiderState::Looping     => Self::Looping,
+            ExtGuiderState::Other       => Self::Other,
+        }
+    }
+}
+
+impl ExtGuiderStatus {
+    /// Info-panel label text
+    pub fn status_label(&self) -> String {
+        match self {
+            Self::Disconnected => "Disconnected".into(),
+            Self::Stopped      => "Stopped".into(),
+            Self::Calibrating  => "Calibrating".into(),
+            Self::Guiding      => "Guiding".into(),
+            Self::Paused       => "Paused".into(),
+            Self::Looping      => "Looping".into(),
+            Self::Other        => "Other".into(),
+            Self::Error(text)  => text.clone(),
+        }
+    }
+
+    pub fn severity(&self) -> ExtGuiderSeverity {
+        match self {
+            Self::Disconnected | Self::Error(_) => ExtGuiderSeverity::Err,
+            Self::Guiding                       => ExtGuiderSeverity::Ok,
+            Self::Stopped | Self::Looping       => ExtGuiderSeverity::Warn,
+            Self::Calibrating | Self::Paused | Self::Other => ExtGuiderSeverity::Neutral,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
 pub struct GuidingActionsState {
     pub start_dither_calibr: bool,
@@ -834,6 +897,7 @@ pub struct GuidingPanelState {
     pub spb_mnt_cal_exp_sensitive:     bool,
     pub spb_ext_dith_dist_sensitive:   bool,
     pub module_panel_visible:          bool,
+    pub ext_guider_status:             ExtGuiderStatus,
     pub spb_mnt_cal_exp_range:         Option<SpinRange>,
     pub actions:                       GuidingActionsState,
 }
@@ -856,6 +920,20 @@ pub fn guiding_panel_state(engine: &Engine) -> GuidingPanelState {
 
     let spb_mnt_cal_exp_range = aux_exp_spin_range(engine.cur_devices.camera().as_deref());
 
+    // is_connected() is the live predicate; state() is a cache that keeps
+    // e.g. Guiding after a PHD2 socket crash
+    let ext_guider_status = if !engine.ext_guider.is_connected() {
+        ExtGuiderStatus::Disconnected
+    } else if let Some(err) = engine.ext_guider.last_err() {
+        ExtGuiderStatus::Error(err)
+    } else {
+        // Safe fallback: a concurrent disconnect can race the two lock acquisitions
+        match engine.ext_guider.state() {
+            Some(s) => ExtGuiderStatus::from(s),
+            None    => ExtGuiderStatus::Disconnected,
+        }
+    };
+
     GuidingPanelState {
         grd_sensitive:                 true,
         rbtn_no_guiding_sensitive:     can_change_mode,
@@ -867,6 +945,7 @@ pub fn guiding_panel_state(engine: &Engine) -> GuidingPanelState {
         spb_mnt_cal_exp_sensitive:     by_main_cam && can_change_mode,
         spb_ext_dith_dist_sensitive:   by_ext && can_change_mode,
         module_panel_visible:          by_ext,
+        ext_guider_status,
         spb_mnt_cal_exp_range,
         actions: GuidingActionsState {
             start_dither_calibr: !dither_calibr && by_main_cam && can_change_mode,
@@ -1198,6 +1277,7 @@ mod tests {
         let guiding = guiding_panel_state(&engine);
         assert!(!guiding.module_panel_visible);
         assert!(!guiding.actions.start_dither_calibr);
+        assert_eq!(guiding.ext_guider_status, ExtGuiderStatus::Disconnected);
 
         let polar = polar_align_panel_state(&engine);
         assert!(polar.slew_speed_list.is_empty());
@@ -1232,6 +1312,35 @@ mod tests {
         assert!(!state.spb_dith_dist_sensitive);
         assert!(state.spb_ext_dith_dist_sensitive);
         assert!(state.module_panel_visible);
+    }
+
+    #[test]
+    fn ext_guider_status_labels_and_severity() {
+        assert_eq!(ExtGuiderStatus::Guiding.status_label(), "Guiding");
+        assert_eq!(ExtGuiderStatus::Guiding.severity(), ExtGuiderSeverity::Ok);
+        assert_eq!(ExtGuiderStatus::Stopped.severity(), ExtGuiderSeverity::Warn);
+        assert_eq!(ExtGuiderStatus::Looping.severity(), ExtGuiderSeverity::Warn);
+        let err = ExtGuiderStatus::Error("boom".into());
+        assert_eq!(err.status_label(), "boom");
+        assert_eq!(err.severity(), ExtGuiderSeverity::Err);
+        assert_eq!(ExtGuiderStatus::Disconnected.status_label(), "Disconnected");
+        assert_eq!(ExtGuiderStatus::Disconnected.severity(), ExtGuiderSeverity::Err);
+        assert_eq!(ExtGuiderStatus::from(ExtGuiderState::Paused), ExtGuiderStatus::Paused);
+        assert_eq!(
+            ExtGuiderStatus::from(ExtGuiderState::Paused).severity(),
+            ExtGuiderSeverity::Neutral
+        );
+    }
+
+    #[test]
+    fn guiding_panel_state_ext_guider_status() {
+        let engine = Engine::new();
+        // Unit tests cannot connect PHD2 (no hardware): only the disconnected case
+        assert_eq!(guiding_panel_state(&engine).ext_guider_status, ExtGuiderStatus::Disconnected);
+
+        engine.options.write().unwrap().guiding.mode = GuidingMode::External;
+        assert!(guiding_panel_state(&engine).module_panel_visible);
+        assert_eq!(guiding_panel_state(&engine).ext_guider_status, ExtGuiderStatus::Disconnected);
     }
 
     #[test]

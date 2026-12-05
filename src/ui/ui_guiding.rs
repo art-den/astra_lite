@@ -3,7 +3,7 @@ use gtk::{prelude::*, glib, glib::clone};
 use macros::FromBuilder;
 
 use crate::{
-    core::{commands::{Command, ModeStart}, engine::*, events::*}, guiding::external_guider::*, hal::events::HalEvent, options::*
+    api::ui_state::ExtGuiderSeverity, core::{commands::{Command, ModeStart}, engine::*, events::*}, hal::events::HalEvent, options::*
 };
 
 use super::{gtk_utils::*, module::*, ui_main::*, utils::*};
@@ -157,8 +157,8 @@ impl UiModule for GuidingUi {
                 drop(options);
                 self.correct_widgets_props();
             }
-            Event::Guider(evt) => {
-                self.process_ext_guider_event(evt);
+            Event::Guider(_) => {
+                self.correct_widgets_props();
             }
             Event::NeedRefreshOptionsView => {
                 self.correct_widgets_props();
@@ -201,8 +201,6 @@ impl GuidingUi {
         self.widgets.spb_ext_dith_dist.set_range(1.0, 300.0);
         self.widgets.spb_ext_dith_dist.set_digits(0);
         self.widgets.spb_ext_dith_dist.set_increments(1.0, 10.0);
-
-        self.show_info_text_disconnected();
     }
 
     fn connect_widgets_events(self: &Rc<Self>) {
@@ -311,6 +309,14 @@ impl GuidingUi {
             self.info_widgets.bx.upcast_ref(),
             s.module_panel_visible
         );
+
+        let color = match s.ext_guider_status.severity() {
+            ExtGuiderSeverity::Ok      => Some(get_ok_color_str()),
+            ExtGuiderSeverity::Warn    => Some(get_warn_color_str()),
+            ExtGuiderSeverity::Err     => Some(get_err_color_str()),
+            ExtGuiderSeverity::Neutral => None,
+        };
+        self.show_info_text(&s.ext_guider_status.status_label(), color);
     }
 
     fn handler_action_start_dither_calibr(&self) {
@@ -321,46 +327,6 @@ impl GuidingUi {
 
     fn handler_action_stop_dither_calibr(&self) {
         self.engine.exec_command(Command::AbortActiveMode);
-    }
-
-    fn process_ext_guider_event(&self, evt: &ExtGuiderEvent) {
-        match evt {
-            ExtGuiderEvent::State(state) =>
-                self.show_ext_guider_state(state),
-            ExtGuiderEvent::Error(err) =>
-                self.show_ext_guider_error(err),
-            ExtGuiderEvent::DitheringFinishedWithErr(err) =>
-                self.show_ext_guider_error(err),
-            ExtGuiderEvent::Connected => {
-                if let Some(state) = self.engine.ext_guider.state() {
-                    self.show_ext_guider_state(&state);
-                }
-            }
-            ExtGuiderEvent::Disconnected =>
-                self.show_info_text_disconnected(),
-            _ => {}
-        }
-    }
-
-    fn show_info_text_disconnected(&self) {
-        self.show_info_text("Disconnected", Some(get_err_color_str()));
-    }
-
-    fn show_ext_guider_error(&self, err: &str) {
-        self.show_info_text(err, Some(get_err_color_str()));
-    }
-
-    fn show_ext_guider_state(&self, state: &ExtGuiderState) {
-        let color = match state {
-            ExtGuiderState::Guiding =>
-                Some(get_ok_color_str()),
-            ExtGuiderState::Stopped|
-            ExtGuiderState::Looping =>
-                Some(get_warn_color_str()),
-            _ =>
-                None,
-        };
-        self.show_info_text(&format!("{:?}", state), color);
     }
 
     fn show_info_text(&self, text: &str, color: Option<&str>) {
