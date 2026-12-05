@@ -88,12 +88,7 @@ impl UiModule for FltWheelUi {
 
     fn on_event(&self, event: &Event) {
         match event {
-            Event::FilterWheelDeviceChanged(new_device_name) => {
-                if self.widgets.cb_device.active_id().as_deref() != Some(new_device_name.as_str()) {
-                    self.excl_caller.exec(|| {
-                        self.widgets.cb_device.set_active_id(Some(new_device_name.as_str()));
-                    });
-                }
+            Event::FilterWheelDeviceChanged(_) => {
                 self.excl_caller.exec(|| {
                     self.update_filters_list_and_select_active();
                 });
@@ -189,14 +184,13 @@ impl FltWheelUi {
 
     fn update_devices_list(&self) {
         let state = crate::api::ui_state::flt_wheel_panel_state(&self.engine);
-        let cur_filter_wheel = self.engine.options.read().unwrap().filter_wheel.device.clone();
         let list: Vec<_> = state.flt_wheel_list.iter()
             .map(|i| (i.id.clone(), i.label.clone()))
             .collect();
         fill_devices_list_into_combobox(
             &list,
             &self.widgets.cb_device,
-            if !cur_filter_wheel.is_empty() { Some(cur_filter_wheel.as_str()) } else { None },
+            state.cb_device_active_id.as_deref(),
             |id| {
                 self.engine.exec_command(select_device_cmd(DeviceKind::FilterWheel, id));
             }
@@ -210,5 +204,12 @@ impl FltWheelUi {
 
     fn apply_widgets_state(&self, s: &crate::api::ui_state::FltWheelPanelState) {
         self.widgets.cb_filter.set_sensitive(s.cb_filter_sensitive);
+        self.widgets.cb_device.set_sensitive(s.cb_device_sensitive);
+        if let Some(id) = &s.cb_device_active_id
+            && self.widgets.cb_device.active_id().as_deref() != Some(id.as_str())
+        {
+            // Phantom `select_device_cmd` from this programmatic change is deduped by the executor
+            self.widgets.cb_device.set_active_id(Some(id.as_str()));
+        }
     }
 }

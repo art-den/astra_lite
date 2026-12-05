@@ -670,6 +670,8 @@ fn telescope_state_label(s: TelescopeState) -> (String, Option<LabelColor>) {
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
 pub struct FltWheelPanelState {
     pub cb_filter_sensitive: bool,
+    pub cb_device_sensitive: bool,
+    pub cb_device_active_id: Option<String>,
     // NOTE: cheap local HAL query; keep it here
     pub flt_wheel_list:     Vec<IdLabel>,
     // NOTE: HAL property query, recomputed on every state build; consider a
@@ -687,6 +689,10 @@ pub fn flt_wheel_panel_state(engine: &Engine) -> FltWheelPanelState {
 
     let flt_wheel_list = device_id_labels(engine, DeviceType::FLT_WHEEL);
 
+    let cur_device = engine.options.read().unwrap().filter_wheel.device.clone();
+    let cb_device_active_id = if cur_device.is_empty() { None } else { Some(cur_device) };
+    let cb_device_sensitive = !flt_wheel_list.is_empty();
+
     let (filters, active_filter) = filter_wheel.as_ref()
         .and_then(|fw| hal_or_report(engine, "Filter wheel list", || fw.list_and_active()))
         .map(|(list, active)| (list, Some(active)))
@@ -694,6 +700,8 @@ pub fn flt_wheel_panel_state(engine: &Engine) -> FltWheelPanelState {
 
     FltWheelPanelState {
         cb_filter_sensitive,
+        cb_device_sensitive,
+        cb_device_active_id,
         flt_wheel_list,
         filters,
         active_filter,
@@ -1599,8 +1607,10 @@ mod tests {
         assert!(cam.frame.bin_list.is_empty());
 
         let flt = flt_wheel_panel_state(&engine);
+        // `cb_device_sensitive` depends on HAL device enumeration, same caveat as `flt_wheel_list`
+        assert!(flt.cb_device_active_id.is_none());
         assert_eq!(
-            FltWheelPanelState { flt_wheel_list: Vec::new(), ..flt },
+            FltWheelPanelState { flt_wheel_list: Vec::new(), cb_device_sensitive: false, ..flt },
             FltWheelPanelState::default()
         );
 
@@ -1773,6 +1783,15 @@ mod tests {
         engine.options.write().unwrap().guiding.mode = GuidingMode::External;
         assert!(guiding_panel_state(&engine).module_panel_visible);
         assert_eq!(guiding_panel_state(&engine).ext_guider_status, ExtGuiderStatus::Disconnected);
+    }
+
+    #[test]
+    fn flt_wheel_panel_state_follows_device_option() {
+        let engine = Engine::new();
+        engine.options.write().unwrap().filter_wheel.device = "dev1".into();
+        let state = flt_wheel_panel_state(&engine);
+        assert_eq!(state.cb_device_active_id, Some("dev1".to_string()));
+        assert_eq!(state.cb_device_sensitive, !state.flt_wheel_list.is_empty());
     }
 
     #[test]
