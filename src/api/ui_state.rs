@@ -17,10 +17,15 @@ use crate::core::commands::{ModeCommand, ModeCommandReply};
 use crate::core::engine::{Engine, ModeKind};
 use crate::core::events::Event;
 use crate::core::mode_polar_align::{PolarAlignCommand, PolarAlignState, PolarAlignmentEvent};
+use crate::core::preview::ResultImageInfo;
 use crate::core::utils::{FileNameArg, FileNameUtils};
 use crate::guiding::external_guider::ExtGuiderState;
 use crate::hal::{Camera, DeviceType, FrameType, HalImpl, HalState, Telescope, TelescopeState};
+use crate::image::cam_db::get_cam_info;
+use crate::image::histogram::HistogramChan;
+use crate::image::info::{FlatInfoChan, LightFrameInfo};
 use crate::image::raw::CalibrMethods;
+use crate::image::stars::Stars;
 use crate::options::{Binning, GuidingMode, PreviewSource};
 use crate::sky_math::math::{HorizCoord, radian_to_degree};
 use crate::utils::log_utils::{error_to_log_string, error_to_user_string};
@@ -1112,6 +1117,76 @@ pub fn guiding_panel_state(engine: &Engine) -> GuidingPanelState {
 // ---------------------------------------------------------------------------
 // Preview
 
+/// Top overlay warning. Authoritative web-contract source; the GTK panel keeps
+/// its own event fast path and does NOT apply this to the label.
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct PreviewOverlayState {
+    pub text: String,
+}
+
+/// Image info section — which box is shown and its raw numbers. The panel
+/// formats numbers into display strings (units stay client-side).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum PreviewInfoState {
+    Light(PreviewLightInfo),
+    Flat(PreviewFlatInfo),
+    Raw(PreviewRawInfo),
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct PreviewLightInfo {
+    pub exposure_s:         f64,
+    pub fwhm:               Option<f32>,
+    pub fwhm_angular:       Option<f32>,
+    pub hfd:                Option<f32>,
+    pub ovality:            Option<f32>,
+    pub stars_count:        usize,
+    pub overexp_count:      usize,
+    pub background_percent: f64,
+    pub noise_percent:      f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct PreviewFlatInfo {
+    pub max_value: u16,
+    pub r:         Option<PreviewFlatChan>,
+    pub g:         Option<PreviewFlatChan>,
+    pub b:         Option<PreviewFlatChan>,
+    pub l:         Option<PreviewFlatChan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct PreviewFlatChan {
+    pub avg: f32,
+    pub p95: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct PreviewRawInfo {
+    pub max_value: u16,
+    pub avg:       f32,
+    pub median:    Option<u16>,
+    pub std_dev:   f32,
+}
+
+/// Per-channel histogram stats. Raw numbers + `max` for client-side percent
+/// formatting; the percent/absolute choice stays in the panel.
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct PreviewHistStatsState {
+    pub max: u16,
+    pub r:   Option<PreviewHistChanStat>,
+    pub g:   Option<PreviewHistChanStat>,
+    pub b:   Option<PreviewHistChanStat>,
+    pub l:   Option<PreviewHistChanStat>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct PreviewHistChanStat {
+    pub mean:    f32,
+    pub median:  Option<u16>,
+    pub std_dev: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
 pub struct PreviewPanelState {
     pub cb_color_sensitive:      bool,
@@ -1126,6 +1201,15 @@ pub struct PreviewPanelState {
     pub scl_wb_green_sensitive:  bool,
     pub l_wb_blue_sensitive:     bool,
     pub scl_wb_blue_sensitive:   bool,
+    // stale-keep via Option: `None` leaves the widget text untouched
+    pub wb_sensor_label:             Option<String>,
+    pub image_res_text:              Option<String>,
+    pub scl_gamma_ready_mark_visible: bool,
+    // `None` = all three info boxes hidden
+    pub info:       Option<PreviewInfoState>,
+    pub hist_stats: PreviewHistStatsState,
+    // web-only; not applied to GTK labels
+    pub overlay_top: Option<PreviewOverlayState>,
 }
 
 pub fn preview_panel_state(engine: &Engine) -> PreviewPanelState {
@@ -1134,13 +1218,89 @@ pub fn preview_panel_state(engine: &Engine) -> PreviewPanelState {
         (options.preview.source, options.preview.wb_auto)
     };
 
-    let (is_color, levels_locked) = {
+    // Image-derived readouts. Stale-keep via Option: `None` when there is no
+    // image (width or height == 0) so the panel leaves the widgets untouched.
+    // Every lock is short-scoped; this builder takes the options lock itself,
+    // so callers must hold no live guards.
+    let (is_color, levels_locked, wb_sensor_label, image_res_text) = {
         let image = match source {
-            PreviewSource::OrigFrame     => engine.preview.image.read().unwrap(),
-            PreviewSource::LiveStacking  => engine.live_stacking.image.read().unwrap(),
+            PreviewSource::OrigFrame    => engine.preview.image.read().unwrap(),
+            PreviewSource::LiveStacking => engine.live_stacking.image.read().unwrap(),
         };
-        (image.is_color(), image.levels_locked())
+        let (width, height) = (image.width(), image.height());
+        let has_image = width > 0 && height > 0;
+
+        let wb_sensor_label = has_image.then(|| {
+            let camera = image.raw_info
+                .as_ref()
+                .map(|info| info.camera.clone())
+                .unwrap_or_default();
+            let sensor_name = get_cam_info(&camera)
+                .map(|cam_info| cam_info.sensor.to_string())
+                .unwrap_or_default();
+            if sensor_name.is_empty() {
+                String::new()
+            } else {
+                format!("({})", sensor_name)
+            }
+        });
+        let image_res_text = has_image.then(|| format!("{} x {}", width, height));
+
+        (image.is_color(), image.levels_locked(), wb_sensor_label, image_res_text)
     };
+
+    // Image info section from the source-selected info store
+    let info = match source {
+        PreviewSource::OrigFrame => {
+            let info = engine.preview.info.read().unwrap();
+            match &*info {
+                ResultImageInfo::LightInfo(info) =>
+                    Some(PreviewInfoState::Light(preview_light_info(&info.stars, &info.image))),
+                ResultImageInfo::FlatInfo(info) =>
+                    Some(PreviewInfoState::Flat(PreviewFlatInfo {
+                        max_value: info.max_value,
+                        r:         info.r.as_ref().map(preview_flat_chan),
+                        g:         info.g.as_ref().map(preview_flat_chan),
+                        b:         info.b.as_ref().map(preview_flat_chan),
+                        l:         info.l.as_ref().map(preview_flat_chan),
+                    })),
+                ResultImageInfo::RawInfo(info) =>
+                    Some(PreviewInfoState::Raw(PreviewRawInfo {
+                        max_value: info.max_value,
+                        avg:       info.avg,
+                        median:    info.median,
+                        std_dev:   info.std_dev,
+                    })),
+                ResultImageInfo::None => None,
+            }
+        }
+        PreviewSource::LiveStacking => {
+            let info = engine.live_stacking.info.read().unwrap();
+            info.as_ref()
+                .map(|info| PreviewInfoState::Light(preview_light_info(&info.stars, &info.image)))
+        }
+    };
+
+    // Histogram stats from the source-selected histogram
+    let hist_stats = {
+        let hist = match source {
+            PreviewSource::OrigFrame    => engine.preview.raw_hist.read().unwrap(),
+            PreviewSource::LiveStacking => engine.live_stacking.hist.read().unwrap(),
+        };
+        PreviewHistStatsState {
+            max: hist.max,
+            r:   hist.r.as_ref().map(preview_hist_chan_stat),
+            g:   hist.g.as_ref().map(preview_hist_chan_stat),
+            b:   hist.b.as_ref().map(preview_hist_chan_stat),
+            l:   hist.l.as_ref().map(preview_hist_chan_stat),
+        }
+    };
+
+    // Authoritative overlay source for the web contract
+    let overlay_top = engine
+        .events
+        .overlay_message()
+        .map(|text| PreviewOverlayState { text: (*text).clone() });
 
     // Display-referred images have fixed display levels and WB
     let levels_unlocked = !levels_locked;
@@ -1159,6 +1319,38 @@ pub fn preview_panel_state(engine: &Engine) -> PreviewPanelState {
         scl_wb_green_sensitive:  rgb_enabled,
         l_wb_blue_sensitive:     rgb_enabled,
         scl_wb_blue_sensitive:   rgb_enabled,
+        wb_sensor_label,
+        image_res_text,
+        scl_gamma_ready_mark_visible: levels_locked,
+        info,
+        hist_stats,
+        overlay_top,
+    }
+}
+
+fn preview_light_info(stars: &Stars, image: &LightFrameInfo) -> PreviewLightInfo {
+    PreviewLightInfo {
+        exposure_s:         image.exposure,
+        fwhm:               stars.info.fwhm,
+        fwhm_angular:       stars.info.fwhm_angular,
+        hfd:                stars.info.hfd,
+        ovality:            stars.info.ovality,
+        stars_count:        stars.items.len(),
+        overexp_count:      stars.items.iter().filter(|s| s.overexposed).count(),
+        background_percent: 100_f64 * image.background as f64 / image.max_value as f64,
+        noise_percent:      100_f64 * image.noise as f64 / image.max_value as f64,
+    }
+}
+
+fn preview_flat_chan(chan: &FlatInfoChan) -> PreviewFlatChan {
+    PreviewFlatChan { avg: chan.avg, p95: chan.p95 }
+}
+
+fn preview_hist_chan_stat(chan: &HistogramChan) -> PreviewHistChanStat {
+    PreviewHistChanStat {
+        mean:    chan.mean,
+        median:  chan.median(),
+        std_dev: chan.std_dev,
     }
 }
 
@@ -1454,6 +1646,17 @@ mod tests {
         let preview = preview_panel_state(&engine);
         assert!(!preview.cb_color_sensitive);
         assert!(!preview.scl_wb_red_sensitive);
+        // No image: stale-keep readouts are None, gamma mark hidden, and the
+        // info/hist/overlay sections are empty
+        assert!(preview.wb_sensor_label.is_none());
+        assert!(preview.image_res_text.is_none());
+        assert!(!preview.scl_gamma_ready_mark_visible);
+        assert!(preview.info.is_none());
+        assert!(preview.hist_stats.r.is_none());
+        assert!(preview.hist_stats.g.is_none());
+        assert!(preview.hist_stats.b.is_none());
+        assert!(preview.hist_stats.l.is_none());
+        assert!(preview.overlay_top.is_none());
     }
 
     #[test]
@@ -1595,6 +1798,122 @@ mod tests {
         // No image loaded: not color, so WB controls stay insensitive
         let state = preview_panel_state(&engine);
         assert!(!state.scl_wb_red_sensitive);
+    }
+
+    #[test]
+    fn preview_info_state_follows_variant() {
+        use crate::image::info::{FlatImageInfo, RawImageStat};
+
+        let engine = Engine::new();
+        // Default source is OrigFrame; no info yet
+        assert!(preview_panel_state(&engine).info.is_none());
+
+        *engine.preview.info.write().unwrap() =
+            ResultImageInfo::FlatInfo(FlatImageInfo::default());
+        assert!(matches!(
+            preview_panel_state(&engine).info,
+            Some(PreviewInfoState::Flat(_))
+        ));
+
+        *engine.preview.info.write().unwrap() =
+            ResultImageInfo::RawInfo(RawImageStat {
+                max_value: 1000,
+                avg:       500.0,
+                median:    Some(500),
+                std_dev:   10.0,
+            });
+        match preview_panel_state(&engine).info {
+            Some(PreviewInfoState::Raw(raw)) => {
+                assert_eq!(raw.max_value, 1000);
+                assert_eq!(raw.median, Some(500));
+            }
+            _ => panic!("expected the Raw variant"),
+        }
+
+        // LiveStacking with nothing stacked yet => no info section
+        engine.options.write().unwrap().preview.source = PreviewSource::LiveStacking;
+        assert!(preview_panel_state(&engine).info.is_none());
+    }
+
+    #[test]
+    fn preview_hist_stats_follows_source() {
+        use crate::image::histogram::HistogramChan;
+
+        let engine = Engine::new();
+        // freq [0, 3, 5] with count 8: the median (8/2 = 4th sample) lands in bin 2
+        let chan = || HistogramChan { mean: 1.5, std_dev: 0.5, count: 8, freq: vec![0, 3, 5] };
+
+        // OrigFrame source: reads preview.raw_hist
+        {
+            let mut hist = engine.preview.raw_hist.write().unwrap();
+            hist.max = 1000;
+            hist.l = Some(chan());
+        }
+        let state = preview_panel_state(&engine);
+        assert_eq!(state.hist_stats.max, 1000);
+        let l = state.hist_stats.l.as_ref().expect("the l channel must be exposed");
+        assert_eq!(l.mean, 1.5);
+        assert_eq!(l.std_dev, 0.5);
+        assert_eq!(l.median, Some(2));
+        assert!(state.hist_stats.r.is_none());
+        assert!(state.hist_stats.g.is_none());
+        assert!(state.hist_stats.b.is_none());
+
+        // LiveStacking source: reads live_stacking.hist instead
+        {
+            let mut hist = engine.live_stacking.hist.write().unwrap();
+            hist.max = 2000;
+            hist.l = Some(chan());
+        }
+        engine.options.write().unwrap().preview.source = PreviewSource::LiveStacking;
+        let state = preview_panel_state(&engine);
+        assert_eq!(state.hist_stats.max, 2000);
+        assert_eq!(state.hist_stats.l.as_ref().expect("the l channel").median, Some(2));
+    }
+
+    #[test]
+    fn overlay_state_follows_event() {
+        use crate::core::events::OverlayMessagePos;
+
+        let engine = Engine::new();
+        assert!(preview_panel_state(&engine).overlay_top.is_none());
+
+        engine.events.send(Event::OverlayMessage {
+            pos:      OverlayMessagePos::Top,
+            text:     Arc::new("8-bit sampling mode".to_string()),
+            time_out: None,
+        });
+        let overlay = preview_panel_state(&engine).overlay_top;
+        assert_eq!(overlay.map(|o| o.text), Some("8-bit sampling mode".to_string()));
+
+        // An empty message clears the cache
+        engine.events.send(Event::OverlayMessage {
+            pos:      OverlayMessagePos::Top,
+            text:     Arc::new(String::new()),
+            time_out: None,
+        });
+        assert!(preview_panel_state(&engine).overlay_top.is_none());
+    }
+
+    #[test]
+    fn overlay_expiry_check() {
+        use std::time::{Duration, Instant};
+        use crate::core::events::overlay_entry_expired;
+
+        let text = Arc::new("warn".to_string());
+
+        // No expiry: never expires
+        assert!(!overlay_entry_expired(&Some((Arc::clone(&text), None)), Instant::now()));
+
+        // Future expiry: not yet expired
+        let now = Instant::now();
+        let future = Some((Arc::clone(&text), Some(now + Duration::from_secs(10))));
+        assert!(!overlay_entry_expired(&future, now));
+
+        // Elapsed expiry: expired
+        let deadline = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(overlay_entry_expired(&Some((text, Some(deadline))), Instant::now()));
     }
 
     #[test]

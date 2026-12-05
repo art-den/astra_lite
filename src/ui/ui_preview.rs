@@ -4,7 +4,7 @@ use gtk::{cairo, gdk, glib::{self, clone}, prelude::*};
 use macros::FromBuilder;
 use serde::{Serialize, Deserialize};
 use crate::{
-    core::{commands::Command, engine::*, events::*, frame_processing::*, preview::ResultImageInfo}, hal::FrameType, image::{cam_db::get_cam_info, histogram::*, image::{Image, ImageLayer}, info::*, io::{READY_IMAGE_GAMMA, save_image_to_tif_file}, preview::*, raw::CalibrMethods, stars::Stars, stars_offset::Offset}, options::*, sky_math::math::radian_to_degree, utils::{io_utils::*, log_utils::*}
+    core::{commands::Command, engine::*, events::*, frame_processing::*, preview::ResultImageInfo}, hal::FrameType, image::{image::{Image, ImageLayer}, info::*, io::{READY_IMAGE_GAMMA, save_image_to_tif_file}, preview::*, raw::CalibrMethods, stars::Stars, stars_offset::Offset}, options::*, sky_math::math::radian_to_degree, utils::{io_utils::*, log_utils::*}
 };
 use super::{gtk_utils::*, module::*, ui_main::*, utils::*};
 
@@ -39,11 +39,8 @@ pub fn init_ui(
         preview_scroll_pos: Cell::new(None),
         light_history:      RefCell::new(Vec::new()),
         calibr_history:     RefCell::new(Vec::new()),
-        flat_info:          RefCell::new(FlatImageInfo::default()),
         preview:            RefCell::new(None),
         preview_cache:      RefCell::new(PreviewCache::default()),
-        is_color_image:     Cell::new(false),
-        levels_locked:      Cell::new(false),
         gamma_mark:         Cell::new(false),
         size_adj_pair:         Cell::new(None),
         image_size:            Cell::new((0, 0)),
@@ -349,12 +346,9 @@ struct PreviewUi {
     preview_scroll_pos: Cell<Option<((f64, f64), (f64, f64))>>,
     light_history:      RefCell<Vec<LightHistoryItem>>,
     calibr_history:     RefCell<Vec<CalibrHistoryItem>>,
-    flat_info:          RefCell<FlatImageInfo>,
     preview:            RefCell<Option<PreviewImageData>>,
     // Gamma tables shared by the full-frame and the part preview paths
     preview_cache:      RefCell<PreviewCache>,
-    is_color_image:     Cell<bool>,
-    levels_locked:      Cell<bool>,
     // Last mark state applied to scl_gamma: marks are updated only on a change
     gamma_mark:         Cell<bool>,
     size_adj_pair:      Cell<Option<(f64, f64)>>,
@@ -422,7 +416,8 @@ impl UiModule for PreviewUi {
     }
 
     fn on_show_options_first_time(&self) {
-        self.correct_widgets_props();
+        let state = crate::api::ui_state::preview_panel_state(&self.engine);
+        self.apply_widgets_state(&state);
     }
 
     fn on_250ms_timer(&self) {
@@ -434,10 +429,13 @@ impl UiModule for PreviewUi {
         }
 
         if !self.options_refresh_pending.replace(false) { return; }
+        // Build the panel state once, before any reads (it takes the options lock)
+        let state = crate::api::ui_state::preview_panel_state(&self.engine);
         self.update_preview(None);
+        self.apply_widgets_state(&state);
+        self.apply_hist_stats(&state.hist_stats);
+        self.apply_info_state(state.info.as_ref());
         self.repaint_histogram();
-        self.show_histogram_stat();
-        self.show_image_info();
     }
 
     fn on_full_screen(&self, full_screen: bool) {
@@ -550,7 +548,8 @@ impl PreviewUi {
                 let Ok(mut ui_options) = self_.ui_options.try_borrow_mut() else { return; };
                 ui_options.hist_percents = chb.is_active();
                 drop(ui_options);
-                self_.show_histogram_stat();
+                let state = crate::api::ui_state::preview_panel_state(&self_.engine);
+                self_.apply_hist_stats(&state.hist_stats);
             })
         );
 
@@ -559,7 +558,8 @@ impl PreviewUi {
                 let Ok(mut ui_options) = self_.ui_options.try_borrow_mut() else { return; };
                 ui_options.flat_percents = chb.is_active();
                 drop(ui_options);
-                self_.show_flat_info();
+                let state = crate::api::ui_state::preview_panel_state(&self_.engine);
+                self_.apply_info_state(state.info.as_ref());
             })
         );
 
@@ -801,11 +801,6 @@ impl PreviewUi {
         options.hist_width = self.widgets.common.pan_preview2.position();
     }
 
-    fn correct_widgets_props(&self) {
-        let state = crate::api::ui_state::preview_panel_state(&self.engine);
-        self.apply_widgets_state(&state);
-    }
-
     fn apply_widgets_state(&self, s: &crate::api::ui_state::PreviewPanelState) {
         self.widgets.ctrl.cb_color.set_sensitive(s.cb_color_sensitive);
         self.widgets.ctrl.chb_wb_auto.set_sensitive(s.chb_wb_auto_sensitive);
@@ -821,12 +816,21 @@ impl PreviewUi {
         self.widgets.ctrl.scl_wb_green.set_sensitive(s.scl_wb_green_sensitive);
         self.widgets.ctrl.l_wb_blue.set_sensitive(s.l_wb_blue_sensitive);
         self.widgets.ctrl.scl_wb_blue.set_sensitive(s.scl_wb_blue_sensitive);
+
+        // `Some`-only writes preserve the stale-keep behavior for empty images
+        if let Some(label) = &s.wb_sensor_label {
+            self.widgets.ctrl.l_wb_sensor.set_label(label);
+        }
+        if let Some(text) = &s.image_res_text {
+            self.widgets.info.e_res_info.set_text(text);
+        }
+
+        self.update_gamma_mark(s.scl_gamma_ready_mark_visible);
     }
 
     /// Marks READY_IMAGE_GAMMA: the gamma that undoes the load-time
     /// linearization of a display-referred image (see `Image::levels_locked`)
-    fn update_gamma_mark(&self) {
-        let show_mark = self.levels_locked.get();
+    fn update_gamma_mark(&self, show_mark: bool) {
         // add_mark()/clear_marks() queue a resize, so run them only on a state change
         if self.gamma_mark.get() == show_mark {
             return;
@@ -860,160 +864,121 @@ impl PreviewUi {
         }
     }
 
-    fn show_image_info(&self) {
+    /// Applies the image info section from the panel state. Replaces the
+    /// engine-reading half of the old `show_image_info`/`show_flat_info`;
+    /// formatting stays here (the state carries raw numbers). Touches no
+    /// engine locks.
+    fn apply_info_state(&self, info_state: Option<&crate::api::ui_state::PreviewInfoState>) {
+        let info = &self.widgets.info;
         let update_info_panel_vis = |is_light_info: bool, is_flat_info: bool, is_raw_info: bool| {
-            self.widgets.info.bx_light_info.set_visible(is_light_info);
-            self.widgets.info.bx_flat_info.set_visible(is_flat_info);
-            self.widgets.info.bx_raw_info.set_visible(is_raw_info);
+            info.bx_light_info.set_visible(is_light_info);
+            info.bx_flat_info.set_visible(is_flat_info);
+            info.bx_raw_info.set_visible(is_raw_info);
         };
 
-        let show_light_info = |stars: &Stars, image: &LightFrameInfo| {
-            self.widgets.info.e_info_exp.set_text(&seconds_to_total_time_str(image.exposure, true));
-
-            let mut fwhm_hfd_str = String::new();
-            if let Some(value) = stars.info.fwhm {
-                fwhm_hfd_str += &format!("{:.1}", value);
-            }
-            if let Some(value) = stars.info.fwhm_angular {
-                fwhm_hfd_str += &format!("({:.1}\")", 60.0 * 60.0 * radian_to_degree(value as f64));
-            }
-            if let Some(value) = stars.info.hfd {
-                fwhm_hfd_str += &format!(" / {:.1}", value);
-            }
-
-            self.widgets.info.e_fwhm.set_text(&fwhm_hfd_str);
-
-            match stars.info.ovality {
-                Some(value) => self.widgets.info.e_ovality.set_text(&format!("{:.1}", value)),
-                None        => self.widgets.info.e_ovality.set_text(""),
-            }
-            let stars_cnt = stars.items.len();
-            let overexp_stars = stars.items.iter().filter(|s| s.overexposed).count();
-            self.widgets.info.e_stars.set_text(&format!("{} ({})", stars_cnt, overexp_stars));
-            let bg = 100_f64 * image.background as f64 / image.max_value as f64;
-            self.widgets.info.e_background.set_text(&format!("{:.2}%", bg));
-            let noise = 100_f64 * image.noise as f64 / image.max_value as f64;
-            self.widgets.info.e_noise.set_text(&format!("{:.4}%", noise));
-            update_info_panel_vis(true, false, false);
+        let Some(state) = info_state else {
+            update_info_panel_vis(false, false, false);
+            return;
         };
 
-        let source = self.engine.options.read().unwrap().preview.source;
-        match source {
-            PreviewSource::OrigFrame => {
-                let info = self.engine.preview.info.read().unwrap();
-                match &*info {
-                    ResultImageInfo::LightInfo(info) => {
-                        show_light_info(&info.stars, &info.image);
-                    },
-                    ResultImageInfo::FlatInfo(info) => {
-                        *self.flat_info.borrow_mut() = info.clone();
-                        update_info_panel_vis(false, true, false);
-                        self.show_flat_info();
-                    },
-                    ResultImageInfo::RawInfo(info) => {
-                        let avg_text = format!(
-                            "{:.1} ({:.1}%)",
-                            info.avg,
-                            100.0 * info.avg / info.max_value as f32
-                        );
-                        self.widgets.info.e_aver.set_text(&avg_text);
-                        let median_text = info.median.map_or("-".to_string(), |median|
-                            format!(
-                                "{} ({:.1}%)",
-                                median,
-                                100.0 * median as f64 / info.max_value as f64
-                            ));
-                        self.widgets.info.e_median.set_text(&median_text);
-                        let dev_text = format!(
-                            "{:.1} ({:.3}%)",
-                            info.std_dev,
-                            100.0 * info.std_dev / info.max_value as f32
-                        );
-                        self.widgets.info.e_std_dev.set_text(&dev_text);
-                        update_info_panel_vis(false, false, true);
-                    },
-                    _ => {
-                        update_info_panel_vis(false, false, false);
-                    },
+        match state {
+            crate::api::ui_state::PreviewInfoState::Light(light) => {
+                info.e_info_exp.set_text(&seconds_to_total_time_str(light.exposure_s, true));
+
+                let mut fwhm_hfd_str = String::new();
+                if let Some(value) = light.fwhm {
+                    fwhm_hfd_str += &format!("{:.1}", value);
                 }
-            }
-            PreviewSource::LiveStacking => {
-                let ls_info = self.engine.live_stacking.info.read().unwrap();
-                if let Some(ls_info) = &*ls_info {
-                    show_light_info(&ls_info.stars, &ls_info.image);
-                } else {
-                    update_info_panel_vis(false, false, false);
+                if let Some(value) = light.fwhm_angular {
+                    fwhm_hfd_str += &format!("({:.1}\")", 60.0 * 60.0 * radian_to_degree(value as f64));
                 }
-            }
-        };
+                if let Some(value) = light.hfd {
+                    fwhm_hfd_str += &format!(" / {:.1}", value);
+                }
+                info.e_fwhm.set_text(&fwhm_hfd_str);
 
+                match light.ovality {
+                    Some(value) => info.e_ovality.set_text(&format!("{:.1}", value)),
+                    None        => info.e_ovality.set_text(""),
+                }
+                info.e_stars.set_text(&format!("{} ({})", light.stars_count, light.overexp_count));
+                info.e_background.set_text(&format!("{:.2}%", light.background_percent));
+                info.e_noise.set_text(&format!("{:.4}%", light.noise_percent));
+                update_info_panel_vis(true, false, false);
+            }
+            crate::api::ui_state::PreviewInfoState::Flat(flat) => {
+                let ui_options = self.ui_options.borrow();
+                let show_chan = |
+                    label: &gtk::Label,
+                    entry: &gtk::Entry,
+                    item:  Option<&crate::api::ui_state::PreviewFlatChan>
+                | {
+                    if let Some(item) = item {
+                        let text =
+                            if ui_options.flat_percents {
+                                let percent_aver = 100.0 * item.avg / flat.max_value as f32;
+                                let percent_p95 = 100.0 * item.p95 as f64 / flat.max_value as f64;
+                                format!("{:.1}% / {:.1}%", percent_aver, percent_p95)
+                            } else {
+                                format!("{:.1} / {}", item.avg, item.p95)
+                            };
+                        entry.set_text(&text);
+                    }
+                    label.set_visible(item.is_some());
+                    entry.set_visible(item.is_some());
+                };
+
+                show_chan(&info.l_flat_r, &info.e_flat_r, flat.r.as_ref());
+                show_chan(&info.l_flat_g, &info.e_flat_g, flat.g.as_ref());
+                show_chan(&info.l_flat_b, &info.e_flat_b, flat.b.as_ref());
+                show_chan(&info.l_flat_l, &info.e_flat_l, flat.l.as_ref());
+                update_info_panel_vis(false, true, false);
+            }
+            crate::api::ui_state::PreviewInfoState::Raw(raw) => {
+                let avg_text = format!(
+                    "{:.1} ({:.1}%)",
+                    raw.avg,
+                    100.0 * raw.avg / raw.max_value as f32
+                );
+                info.e_aver.set_text(&avg_text);
+                let median_text = raw.median.map_or("-".to_string(), |median|
+                    format!(
+                        "{} ({:.1}%)",
+                        median,
+                        100.0 * median as f64 / raw.max_value as f64
+                    ));
+                info.e_median.set_text(&median_text);
+                let dev_text = format!(
+                    "{:.1} ({:.3}%)",
+                    raw.std_dev,
+                    100.0 * raw.std_dev / raw.max_value as f32
+                );
+                info.e_std_dev.set_text(&dev_text);
+                update_info_panel_vis(false, false, true);
+            }
+        }
     }
 
-    fn show_flat_info(&self) {
-        let info = self.flat_info.borrow();
-        let ui_options = self.ui_options.borrow();
-        let show_chan = |label: &gtk::Label, entry: &gtk::Entry, item: Option<&FlatInfoChan>| {
-            if let Some(item) = item {
-                let text =
-                    if ui_options.flat_percents {
-                        let percent_aver = 100.0 * item.avg / info.max_value as f32;
-                        let percent_p95 = 100.0 * item.p95 as f64 / info.max_value as f64;
-                        format!("{:.1}% / {:.1}%", percent_aver, percent_p95)
-                    } else {
-                        format!("{:.1} / {}", item.avg, item.p95)
-                    };
-                entry.set_text(&text);
-            }
-            label.set_visible(item.is_some());
-            entry.set_visible(item.is_some());
-        };
-
-        show_chan(&self.widgets.info.l_flat_r, &self.widgets.info.e_flat_r, info.r.as_ref());
-        show_chan(&self.widgets.info.l_flat_g, &self.widgets.info.e_flat_g, info.g.as_ref());
-        show_chan(&self.widgets.info.l_flat_b, &self.widgets.info.e_flat_b, info.b.as_ref());
-        show_chan(&self.widgets.info.l_flat_l, &self.widgets.info.e_flat_l, info.l.as_ref());
-    }
-
-    /// Updates the preview bookkeeping (source image info, zoom, scroll area size,
-    /// centering), syncs the dependent widgets (gamma mark, sensitivity)
-    /// and requests a repaint.
+    /// Updates the preview bookkeeping (source image size, zoom, scroll area
+    /// size, centering) and requests a repaint. Panel state (gamma mark,
+    /// sensitivity, readouts) is applied separately by the entry points from a
+    /// single `preview_panel_state` build.
     /// Note: this doesn't mark the part image dirty - option-only changes don't
     /// alter the part; new frames do it in show_frame_processing_result.
     fn update_preview(&self, keep_center: Option<(f64, f64)>) {
         let preview_options = self.engine.options.read().unwrap().preview.clone();
         let pp = preview_options.preview_params();
 
-        let (orig_width, orig_height, is_color_image, levels_locked, camera) = {
+        let (orig_width, orig_height) = {
             let image = match preview_options.source {
-                PreviewSource::OrigFrame =>
-                    self.engine.preview.image.read().unwrap(),
-                PreviewSource::LiveStacking =>
-                    self.engine.live_stacking.image.read().unwrap(),
+                PreviewSource::OrigFrame    => self.engine.preview.image.read().unwrap(),
+                PreviewSource::LiveStacking => self.engine.live_stacking.image.read().unwrap(),
             };
-            let camera = image.raw_info
-                .as_ref()
-                .map(|info| info.camera.clone())
-                .unwrap_or_default();
-            (image.width(), image.height(), image.is_color(), image.levels_locked(), camera)
+            (image.width(), image.height())
         };
 
         if orig_width > 0 && orig_height > 0 {
             self.image_size.set((orig_width, orig_height));
-            self.is_color_image.set(is_color_image);
-            self.levels_locked.set(levels_locked);
-
-            let sensor_name = get_cam_info(&camera)
-                .map(|cam_info| cam_info.sensor.to_string())
-                .unwrap_or_default();
-            let sensor_label = if sensor_name.is_empty() {
-                String::new()
-            } else {
-                format!("({})", sensor_name)
-            };
-            self.widgets.ctrl.l_wb_sensor.set_label(&sensor_label);
-
-            self.widgets.info.e_res_info
-                .set_text(&format!("{} x {}", orig_width, orig_height));
 
             let (mut img_width, mut img_height) = pp.get_preview_img_size(
                 orig_width,
@@ -1089,13 +1054,9 @@ impl PreviewUi {
         } else {
             *self.preview.borrow_mut() = None;
             self.size_adj_pair.set(None);
-            self.is_color_image.set(false);
-            self.levels_locked.set(false);
         }
 
         self.widgets.image.da_image.queue_draw();
-        self.update_gamma_mark();
-        self.correct_widgets_props();
     }
 
     fn apply_pending_size_adj(&self) {
@@ -1493,7 +1454,10 @@ impl PreviewUi {
         self.widgets.ctrl.cb_scale.set_active_id(options.preview.scale.to_active_id());
         drop(options);
 
+        // Build the state after dropping the options guard (the builder locks it)
+        let state = crate::api::ui_state::preview_panel_state(&self.engine);
         self.update_preview(Some((image_x as _, image_y as _)));
+        self.apply_widgets_state(&state);
     }
 
     fn handler_action_save_image_preview(&self) {
@@ -1619,14 +1583,17 @@ impl PreviewUi {
                 if let Some(p) = self.preview.borrow_mut().as_mut() {
                     p.dirty = true;
                 }
+                let state = crate::api::ui_state::preview_panel_state(&self.engine);
                 self.update_preview(None);
+                self.apply_widgets_state(&state);
                 self.repaint_histogram();
-                self.show_histogram_stat();
+                self.apply_hist_stats(&state.hist_stats);
             }
             FrameProcessEvent::RawHistogramReady
             if is_mode_current(false) || is_from_file_image => {
+                let state = crate::api::ui_state::preview_panel_state(&self.engine);
+                self.apply_hist_stats(&state.hist_stats);
                 self.repaint_histogram();
-                self.show_histogram_stat();
             }
             FrameProcessEvent::RawFrameReady(event)
             if is_mode_current(false) || is_from_file_image => {
@@ -1652,9 +1619,11 @@ impl PreviewUi {
                 if let Some(p) = self.preview.borrow_mut().as_mut() {
                     p.dirty = true;
                 }
+                let state = crate::api::ui_state::preview_panel_state(&self.engine);
                 self.update_preview(None);
+                self.apply_widgets_state(&state);
                 self.repaint_histogram();
-                self.show_histogram_stat();
+                self.apply_hist_stats(&state.hist_stats);
             }
             FrameProcessEvent::LightFrameInfo(info) => {
                 let history_item = LightHistoryItem {
@@ -1681,40 +1650,37 @@ impl PreviewUi {
             }
             FrameProcessEvent::OrigFrameInfoReady
             if is_mode_current(false) || is_from_file_image => {
-                self.show_image_info();
+                let state = crate::api::ui_state::preview_panel_state(&self.engine);
+                self.apply_info_state(state.info.as_ref());
                 // The stars are known only now, after the prev image repaint:
                 // redraw, so the rgb conversion is redone with the new star list
                 self.widgets.image.da_image.queue_draw();
             }
             FrameProcessEvent::LiveStackingInfoReady
             if is_mode_current(true) => {
-                self.show_image_info();
+                let state = crate::api::ui_state::preview_panel_state(&self.engine);
+                self.apply_info_state(state.info.as_ref());
                 self.widgets.image.da_image.queue_draw();
             }
             _ => {}
         }
     }
 
-    fn show_histogram_stat(&self) {
-        let options = self.engine.options.read().unwrap();
-        let hist = match options.preview.source {
-            PreviewSource::OrigFrame =>
-                self.engine.preview.raw_hist.read().unwrap(),
-            PreviewSource::LiveStacking =>
-                self.engine.live_stacking.hist.read().unwrap(),
-        };
-        drop(options);
+    /// Applies the histogram stat rows from the panel state. Replaces the
+    /// engine-reading half of the old `show_histogram_stat`; formatting (the
+    /// percent/absolute choice) stays here. Touches no engine locks.
+    fn apply_hist_stats(&self, stats: &crate::api::ui_state::PreviewHistStatsState) {
         let ui_options = self.ui_options.borrow();
-        let max = hist.max as f32;
+        let max = stats.max as f32;
         let show_chan_data = |
-            chan:     &Option<HistogramChan>,
+            chan:     &Option<crate::api::ui_state::PreviewHistChanStat>,
             l_cap:    &gtk::Label,
             l_mean:   &gtk::Label,
             l_median: &gtk::Label,
             l_dev:    &gtk::Label
         | {
             if let Some(chan) = chan.as_ref() {
-                if let Some(median) = chan.median() {
+                if let Some(median) = chan.median {
                     if ui_options.hist_percents {
                         l_mean.set_label(&format!("{:.1}%", 100.0 * chan.mean / max));
                         l_median.set_label(&format!("{:.1}%", 100.0 * median as f32 / max));
@@ -1737,7 +1703,7 @@ impl PreviewUi {
         };
 
         show_chan_data(
-            &hist.r,
+            &stats.r,
             &self.widgets.stat.l_r_cap,
             &self.widgets.stat.l_r_mean,
             &self.widgets.stat.l_r_median,
@@ -1745,7 +1711,7 @@ impl PreviewUi {
         );
 
         show_chan_data(
-            &hist.g,
+            &stats.g,
             &self.widgets.stat.l_g_cap,
             &self.widgets.stat.l_g_mean,
             &self.widgets.stat.l_g_median,
@@ -1753,7 +1719,7 @@ impl PreviewUi {
         );
 
         show_chan_data(
-            &hist.b,
+            &stats.b,
             &self.widgets.stat.l_b_cap,
             &self.widgets.stat.l_b_mean,
             &self.widgets.stat.l_b_median,
@@ -1761,7 +1727,7 @@ impl PreviewUi {
         );
 
         show_chan_data(
-            &hist.l,
+            &stats.l,
             &self.widgets.stat.l_l_cap,
             &self.widgets.stat.l_l_mean,
             &self.widgets.stat.l_l_median,
