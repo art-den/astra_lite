@@ -1,14 +1,13 @@
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 use gtk::{glib, prelude::*, glib::clone};
 use macros::FromBuilder;
 
 use crate::{
     core::{commands::{select_device_cmd, Command, DeviceCommand, DeviceKind}, engine::Engine, events::*},
-    hal::{DeviceType, HalState, TelescopeState, events::HalEvent},
+    hal::{DeviceType, HalState, events::HalEvent},
     options::*,
     ui::ui_main::MainUi,
 };
-use ::indi::{degree_to_str, hour_to_str};
 
 use super::{gtk_utils::*, module::*, utils::*};
 
@@ -28,9 +27,6 @@ pub fn init_ui(
         excl:            ExclusiveCaller::new(),
         engine:          Arc::clone(engine),
         delayed_actions: DelayedActions::new(500),
-        prev_info_state: Cell::new(None),
-        prev_info_ra:    Cell::new(0.0),
-        prev_info_dec:   Cell::new(0.0),
     });
 
     obj.init_widgets();
@@ -118,9 +114,6 @@ struct MountUi {
     excl:            ExclusiveCaller,
     engine:          Arc<Engine>,
     delayed_actions: DelayedActions<DelayedAction>,
-    prev_info_state: Cell<Option<TelescopeState>>,
-    prev_info_ra:    Cell<f64>,
-    prev_info_dec:   Cell<f64>,
 }
 
 impl Drop for MountUi {
@@ -181,7 +174,6 @@ impl UiModule for MountUi {
                     });
                 }
                 self.fill_mount_speed_list_widget();
-                self.show_cur_mount_state();
                 self.correct_widgets_props();
             }
             _ => {}
@@ -214,7 +206,7 @@ impl UiModule for MountUi {
             HalEvent::TelescopeStateChanged { device_id, state } => {
                 let option = self.engine.options.read().unwrap();
                 if option.mount.device == **device_id {
-                    self.show_info(Some(*state));
+                    self.apply_info_state(&crate::api::ui_state::mount_info_state(&self.engine, Some(*state)));
                 }
             }
             HalEvent::TelescopeTrackingChanged { device_id, tracking } => {
@@ -227,7 +219,6 @@ impl UiModule for MountUi {
                 let option = self.engine.options.read().unwrap();
                 if option.mount.device == **device_id {
                     drop(option);
-                    self.show_mount_parked_state(true);
                     self.correct_widgets_props();
                 }
             }
@@ -235,7 +226,6 @@ impl UiModule for MountUi {
                 let option = self.engine.options.read().unwrap();
                 if option.mount.device == **device_id {
                     drop(option);
-                    self.show_mount_parked_state(false);
                     self.correct_widgets_props();
                 }
             }
@@ -346,7 +336,7 @@ impl MountUi {
     fn correct_widgets_props(&self) {
         let state = crate::api::ui_state::mount_panel_state(&self.engine);
         self.apply_widgets_state(&state);
-        self.show_info(None);
+        self.apply_info_state(&crate::api::ui_state::mount_info_state(&self.engine, None));
     }
 
     fn apply_widgets_state(&self, s: &crate::api::ui_state::MountPanelState) {
@@ -356,11 +346,37 @@ impl MountUi {
         self.widgets.chb_inv_ns.set_sensitive(s.chb_inv_ns_sensitive);
         self.widgets.chb_inv_we.set_sensitive(s.chb_inv_we_sensitive);
 
+        self.excl.exec(|| {
+            self.widgets.chb_tracking.set_active(s.chb_tracking_active);
+        });
+        self.excl.exec(|| {
+            self.widgets.chb_parked.set_active(s.chb_parked_active);
+        });
+
         for btn in self.get_nav_buttons() {
             btn.set_sensitive(s.nav_buttons_sensitive);
         }
 
         self.main_ui.set_module_panel_visible(self.info_widgets.bx.upcast_ref(), s.module_panel_visible);
+    }
+
+    fn apply_info_state(&self, s: &crate::api::ui_state::MountInfoState) {
+        if let Some(text) = &s.state_text {
+            let mut label = format!("<b>{}</b>", text);
+            if let Some(color) = s.state_color {
+                let color_str = match color {
+                    crate::api::ui_state::LabelColor::Ok   => get_ok_color_str(),
+                    crate::api::ui_state::LabelColor::Warn => get_warn_color_str(),
+                    crate::api::ui_state::LabelColor::Err  => get_err_color_str(),
+                };
+                label = format!("<span foreground='{}'>{}</span>", color_str, label);
+            }
+            self.info_widgets.l_state.set_label(&label);
+        }
+
+        if let Some(text) = &s.pos_text {
+            self.info_widgets.l_pos.set_label(text);
+        }
     }
 
     fn handler_nav_mount_btn_pressed(&self, button: &gtk::Button) {
@@ -435,22 +451,6 @@ impl MountUi {
         });
     }
 
-    fn show_mount_parked_state(&self, parked: bool) {
-        self.excl.exec(|| {
-            self.widgets.chb_parked.set_active(parked);
-        });
-    }
-
-    fn show_cur_mount_state(&self) {
-        let Some(telescope) = self.engine.cur_devices.telescope() else { return; };
-
-        let parked = telescope.is_parked().unwrap_or(false);
-        self.show_mount_parked_state(parked);
-
-        let tracking = telescope.is_tracking().unwrap_or(false);
-        self.show_mount_tracking_state(tracking);
-    }
-
     fn handler_delayed_action(&self, action: &DelayedAction) {
         match action {
             DelayedAction::CorrectWidgetsProps => {
@@ -462,47 +462,6 @@ impl MountUi {
             DelayedAction::FillDevicesList => {
                 self.fill_devices_list();
             }
-        }
-    }
-
-    fn show_info(&self, state: Option<TelescopeState>) {
-        let Some(telescope) = self.engine.cur_devices.telescope() else {
-            self.info_widgets.l_pos.set_label("---");
-            return;
-        };
-
-        let new_state = state
-            .or_else(|| telescope.state().ok())
-            .unwrap_or(TelescopeState::Error);
-
-        if self.prev_info_state.get() != Some(new_state) {
-            self.prev_info_state.set(Some(new_state));
-            let (text, color_str) = match new_state {
-                TelescopeState::Stopped   => ("Stopped", Some(get_warn_color_str())),
-                TelescopeState::Parked    => ("Parked", None),
-                TelescopeState::Tracking  => ("Tracking", Some(get_ok_color_str())),
-                TelescopeState::Slewing   => ("Slewing", Some(get_warn_color_str())),
-                TelescopeState::Error     => ("Error", Some(get_err_color_str())),
-                TelescopeState::Correction => ("Correction", Some(get_warn_color_str())),
-                TelescopeState::Moved     => ("Moved", Some(get_warn_color_str())),
-            };
-            let mut text = format!("<b>{}</b>", text);
-            if let Some(color_str) = color_str {
-                text = format!("<span foreground='{}'>{}</span>", color_str, text);
-            }
-            self.info_widgets.l_state.set_label(&text);
-        }
-
-        if let Ok((ra, dec)) = telescope.eq_coord()
-        && (ra != self.prev_info_ra.get() || dec != self.prev_info_dec.get()) {
-            self.prev_info_ra.set(ra);
-            self.prev_info_dec.set(dec);
-            let text = format!(
-                "{} {}",
-                hour_to_str(ra),
-                degree_to_str(dec)
-            );
-            self.info_widgets.l_pos.set_label(&text);
         }
     }
 }

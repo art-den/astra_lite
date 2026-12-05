@@ -19,10 +19,11 @@ use crate::core::events::Event;
 use crate::core::mode_polar_align::{PolarAlignCommand, PolarAlignState};
 use crate::core::utils::{FileNameArg, FileNameUtils};
 use crate::guiding::external_guider::ExtGuiderState;
-use crate::hal::{Camera, DeviceType, FrameType, HalImpl, HalState, Telescope};
+use crate::hal::{Camera, DeviceType, FrameType, HalImpl, HalState, Telescope, TelescopeState};
 use crate::image::raw::CalibrMethods;
 use crate::options::{Binning, GuidingMode, PreviewSource};
 use crate::utils::log_utils::{error_to_log_string, error_to_user_string};
+use ::indi::{degree_to_str, hour_to_str};
 
 /// Serializable spinbutton range + parameters (mirrors `correct_spinbutton_by_range`).
 #[derive(Clone, Debug, PartialEq, Default, Serialize)]
@@ -549,6 +550,8 @@ pub struct MountPanelState {
     pub chb_inv_ns_sensitive:   bool,
     pub chb_inv_we_sensitive:   bool,
     pub nav_buttons_sensitive:  bool,
+    pub chb_tracking_active:    bool,
+    pub chb_parked_active:      bool,
     // NOTE: cheap local HAL query; keep it here
     pub mount_list:             Vec<IdLabel>,
     // NOTE: HAL property query, recomputed on every state build; consider a
@@ -566,6 +569,9 @@ pub fn mount_panel_state(engine: &Engine) -> MountPanelState {
         .unwrap_or(false);
     let parked = telescope.as_ref()
         .and_then(|t| t.is_parked().ok())
+        .unwrap_or(false);
+    let tracking = telescope.as_ref()
+        .and_then(|t| t.is_tracking().ok())
         .unwrap_or(false);
 
     let mode_kind = {
@@ -587,8 +593,68 @@ pub fn mount_panel_state(engine: &Engine) -> MountPanelState {
         chb_inv_ns_sensitive:   move_enabled,
         chb_inv_we_sensitive:   move_enabled,
         nav_buttons_sensitive:  move_enabled,
+        chb_tracking_active:    tracking,
+        chb_parked_active:      parked,
         mount_list,
         slew_speed_list,
+    }
+}
+
+/// Color role for the mount state label; the GTK UI resolves roles to theme
+/// colors and wraps text in Pango markup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum LabelColor { Ok, Warn, Err }
+
+#[derive(Clone, Debug, PartialEq, Default, Serialize)]
+pub struct MountInfoState {
+    /// Bold `l_state` text; None = no telescope selected (label unchanged, as today).
+    pub state_text:  Option<String>,
+    pub state_color: Option<LabelColor>,
+    /// Formatted "RA Dec"; None = `eq_coord()` failed (label unchanged, as today);
+    /// `Some("---")` when no telescope is selected.
+    pub pos_text:    Option<String>,
+}
+
+/// `pushed` = state from `HalEvent::TelescopeStateChanged` (preferred over a
+/// re-query to avoid racing a driver mid-transition); None = query
+/// `telescope.state()` (full rebuild / web API path).
+pub fn mount_info_state(engine: &Engine, pushed: Option<TelescopeState>) -> MountInfoState {
+    let Some(telescope) = engine.cur_devices.telescope() else {
+        // No telescope selected: pos shows "---", state label left unchanged
+        return MountInfoState {
+            pos_text: Some("---".to_string()),
+            ..Default::default()
+        };
+    };
+
+    // NOTE: deliberate deviation from `hal_or_report`: this getter runs on every
+    // TelescopeStateChanged event; transient state() errors during transitions
+    // are normal and would spam Event::ErrorMessage. Fall back to Error silently.
+    let state = pushed
+        .or_else(|| telescope.state().ok())
+        .unwrap_or(TelescopeState::Error);
+    let (state_text, state_color) = telescope_state_label(state);
+
+    let pos_text = telescope.eq_coord().ok()
+        .map(|(ra, dec)| format!("{} {}", hour_to_str(ra), degree_to_str(dec)));
+
+    MountInfoState {
+        state_text:  Some(state_text),
+        state_color,
+        pos_text,
+    }
+}
+
+/// Pure mapping, unit-testable without devices.
+fn telescope_state_label(s: TelescopeState) -> (String, Option<LabelColor>) {
+    match s {
+        TelescopeState::Stopped    => ("Stopped".to_string(), Some(LabelColor::Warn)),
+        TelescopeState::Parked     => ("Parked".to_string(), None),
+        TelescopeState::Tracking   => ("Tracking".to_string(), Some(LabelColor::Ok)),
+        TelescopeState::Slewing    => ("Slewing".to_string(), Some(LabelColor::Warn)),
+        TelescopeState::Error      => ("Error".to_string(), Some(LabelColor::Err)),
+        TelescopeState::Correction => ("Correction".to_string(), Some(LabelColor::Warn)),
+        TelescopeState::Moved      => ("Moved".to_string(), Some(LabelColor::Warn)),
     }
 }
 
@@ -1295,6 +1361,15 @@ mod tests {
             MountPanelState::default()
         );
 
+        // No telescope: pos shows "---", state label untouched; the pushed
+        // payload is ignored while no telescope is selected
+        let no_telescope = MountInfoState {
+            pos_text: Some("---".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(mount_info_state(&engine, None), no_telescope);
+        assert_eq!(mount_info_state(&engine, Some(TelescopeState::Slewing)), no_telescope);
+
         assert_eq!(plate_solve_panel_state(&engine), PlateSolvePanelState::default());
 
         let focuser = focuser_panel_state(&engine);
@@ -1444,6 +1519,17 @@ mod tests {
         assert_eq!(HalConnState::Error("boom".into()).status_label(true), "Connection error");
         assert_eq!(HalConnState::from(HalState::Error("x".into())), HalConnState::Error("x".into()));
         assert_eq!(HalConnState::from(HalState::Connecting), HalConnState::Connecting);
+    }
+
+    #[test]
+    fn telescope_state_label_mapping() {
+        assert_eq!(telescope_state_label(TelescopeState::Stopped), ("Stopped".to_string(), Some(LabelColor::Warn)));
+        assert_eq!(telescope_state_label(TelescopeState::Parked), ("Parked".to_string(), None));
+        assert_eq!(telescope_state_label(TelescopeState::Tracking), ("Tracking".to_string(), Some(LabelColor::Ok)));
+        assert_eq!(telescope_state_label(TelescopeState::Slewing), ("Slewing".to_string(), Some(LabelColor::Warn)));
+        assert_eq!(telescope_state_label(TelescopeState::Error), ("Error".to_string(), Some(LabelColor::Err)));
+        assert_eq!(telescope_state_label(TelescopeState::Correction), ("Correction".to_string(), Some(LabelColor::Warn)));
+        assert_eq!(telescope_state_label(TelescopeState::Moved), ("Moved".to_string(), Some(LabelColor::Warn)));
     }
 
     #[test]
