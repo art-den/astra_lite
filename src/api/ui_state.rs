@@ -1485,6 +1485,23 @@ mod tests {
     }
 
     #[test]
+    fn plate_solve_panel_state_ignores_solver_options() {
+        use crate::options::{Gain, PlateSolverType};
+
+        let engine = Engine::new();
+        {
+            let mut o = engine.options.write().unwrap();
+            o.plate_solver.solver        = PlateSolverType::Astrometry;
+            o.plate_solver.exposure      = 12.5;
+            o.plate_solver.gain          = Gain::Max;
+            o.plate_solver.bin           = Binning::Bin2;
+            o.plate_solver.timeout       = 77;
+            o.plate_solver.blind_timeout = 88;
+        }
+        assert_eq!(plate_solve_panel_state(&engine), PlateSolvePanelState::default());
+    }
+
+    #[test]
     fn hardware_panel_state_without_connections() {
         let engine = Engine::new();
         let state = hardware_panel_state(&engine, false);
