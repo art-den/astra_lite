@@ -41,7 +41,7 @@ impl IndiPanelWidget {
         let (sender, receiver) = async_channel::unbounded();
 
         let indi_conn = indi.connect_event_handler(move |evt| {
-            sender.send_blocking(evt).unwrap();
+            _ = sender.send_blocking(evt);
         });
 
         let stack = gtk::Stack::builder()
