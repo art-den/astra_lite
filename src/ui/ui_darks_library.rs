@@ -208,7 +208,10 @@ impl UiModule for DarksLibraryUI {
     }
 
     fn get_options(&self, options: &mut Options) {
-        options.calibr.dark_library_path = self.widgets.common.fch_dark_library.filename().unwrap_or_default();
+        // An empty chooser (GTK set_filename is a no-op for a missing folder) must not wipe the saved path
+        if let Some(path) = self.widgets.common.fch_dark_library.filename() {
+            options.calibr.dark_library_path = path;
+        }
         self.get_library_options(&mut options.darks_library);
     }
 
@@ -607,8 +610,9 @@ impl DarksLibraryUI {
 
         self.widgets.common.fch_dark_library.connect_file_set(
             clone!(@weak self as self_ => move |fch| {
+                let Some(path) = fch.filename() else { return; };
                 let patch = OptionPatch::Calibr(CalibrOptionPatch {
-                    dark_library_path: Some(fch.filename().unwrap_or_default()),
+                    dark_library_path: Some(path),
                     ..Default::default()
                 });
                 self_.engine.exec_command(Command::ChangeOptions(patch));
