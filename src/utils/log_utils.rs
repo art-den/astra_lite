@@ -105,8 +105,7 @@ mod tests {
     impl std::error::Error for DummyError {}
 
     fn make_report() -> eyre::Report {
-        let res: Result<(), DummyError> = Err(DummyError);
-        res.unwrap_err().into()
+        DummyError.into()
     }
 
     #[test]
