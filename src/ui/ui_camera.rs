@@ -614,9 +614,10 @@ impl CameraUi {
 
         self.widgets.ctrl.cb_heater.connect_active_id_notify(
             clone!(@weak self as self_ => move |cb| {
-                let heater_str = cb.active_id().map(|id| id.to_string());
+                // NULL active-id = refill artifact, not a user selection: ignore to keep saved values
+                let Some(id) = cb.active_id() else { return; };
                 let patch = OptionPatch::CamCtrl(CamCtrlOptionPatch {
-                    heater_str: Some(heater_str),
+                    heater_str: Some(Some(id.to_string())),
                     ..Default::default()
                 });
                 self_.engine.exec_command(Command::ChangeOptions(patch));
@@ -635,9 +636,10 @@ impl CameraUi {
 
         self.widgets.ctrl.cb_conv_gain.connect_active_id_notify(
             clone!(@weak self as self_ => move |cb| {
-                let conv_gain_str = cb.active_id().map(|id| id.to_string());
+                // See the cb_heater notify handler above
+                let Some(id) = cb.active_id() else { return; };
                 let patch = OptionPatch::CamCtrl(CamCtrlOptionPatch {
-                    conv_gain_str: Some(conv_gain_str),
+                    conv_gain_str: Some(Some(id.to_string())),
                     ..Default::default()
                 });
                 self_.engine.exec_command(Command::ChangeOptions(patch));
@@ -718,7 +720,9 @@ impl CameraUi {
 
         self.widgets.frame.cb_bin.connect_active_id_notify(
             clone!(@weak self as self_ => move |cb| {
-                let binning = Binning::from_active_id(cb.active_id().as_deref());
+                // See the cb_heater notify handler above
+                let Some(id) = cb.active_id() else { return; };
+                let binning = Binning::from_active_id(Some(id.as_str()));
                 let patch = OptionPatch::CamFrame(FrameOptionPatch {
                     binning: Some(binning),
                     ..Default::default()
@@ -1061,7 +1065,10 @@ impl CameraUi {
         options.cam.frame.auto_exp     = frame.chb_auto_exp.is_active();
         options.cam.frame.gain         = frame.spb_gain.value();
         options.cam.frame.offset       = frame.spb_offset.value() as i32;
-        options.cam.frame.binning      = Binning::from_active_id(frame.cb_bin.active_id().as_deref());
+        // An empty combo (failed/unavailable bin list) must not rewrite the saved binning
+        if let Some(id) = frame.cb_bin.active_id() {
+            options.cam.frame.binning = Binning::from_active_id(Some(id.as_str()));
+        }
         options.cam.frame.crop         = Crop::from_active_id(frame.cb_crop.active_id().as_deref());
     }
 
@@ -1298,7 +1305,8 @@ impl CameraUi {
         }
     }
 
-    // remove_all -> append items -> restore last active, else saved value, else first item
+    // remove_all -> append items -> restore last active, else saved value, else first item.
+    // A failed set_active_id/set_active here fires notify::active-id(NULL); notify handlers must ignore it.
     fn fill_id_label_combo(
         cb:         &gtk::ComboBoxText,
         items:      &[crate::api::ui_state::IdLabel],
