@@ -54,6 +54,17 @@ fn get_values(chb: &gtk::CheckButton, entry: &gtk::Entry) -> ValuesItem {
     }
 }
 
+// Exposure must be positive; temperature/gain/offset may legitimately be <= 0
+fn get_positive_values(chb: &gtk::CheckButton, entry: &gtk::Entry) -> ValuesItem {
+    ValuesItem {
+        used:   chb.is_active(),
+        values: parse_values(&entry.text())
+            .into_iter()
+            .filter(|v| is_valid_exposure(*v))
+            .collect(),
+    }
+}
+
 #[derive(FromBuilder)]
 struct CommonWidgets {
     bx:               gtk::Box,
@@ -421,7 +432,7 @@ impl DarksLibraryUI {
             frames_count: multiple_of_5(w.spb_dark_cnt.value() as usize),
             integr_time: w.spb_dark_integr.value(),
             temperature: get_values(&w.chb_dark_temp, &w.e_dark_temp),
-            exposure: get_values(&w.chb_dark_exp, &w.e_dark_exp),
+            exposure: get_positive_values(&w.chb_dark_exp, &w.e_dark_exp),
             gain: get_values(&w.chb_dark_gain, &w.e_dark_gain),
             offset: get_values(&w.chb_dark_offset, &w.e_dark_offset),
             binning: BinningOptions {

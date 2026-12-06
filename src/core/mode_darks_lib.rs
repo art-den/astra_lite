@@ -34,8 +34,13 @@ pub struct MasterFileCreationProgramItem {
     pub crop:        Crop,
 }
 
+// saturating_add guards against overflow when the frame count is huge (e.g. tiny exposure)
 pub fn multiple_of_5(v: usize) -> usize {
-    ((v + 4) / 5) * 5
+    v.saturating_add(4) / 5 * 5
+}
+
+pub fn is_valid_exposure(v: f64) -> bool {
+    v.is_finite() && v > 0.0
 }
 
 impl DefectPixelsOptions {
@@ -64,6 +69,9 @@ impl DefectPixelsOptions {
         };
 
         let exposure = if self.exposure_used { self.exposure } else { cam_opts.frame.exp_main };
+        if !is_valid_exposure(exposure) {
+            eyre::bail!("Defect pixels exposure must be positive and finite: {exposure}");
+        }
 
         let gain = if self.gain_used { self.gain } else {  cam_opts.frame.gain };
         let offset = if self.offset_used { self.offset as i32 } else {  cam_opts.frame.offset };
@@ -128,6 +136,9 @@ impl MasterDarksOptions {
         };
 
         let exposures = get(&self.exposure, cam_opts.frame.exp_main);
+        if exposures.iter().any(|e| !is_valid_exposure(*e)) {
+            eyre::bail!("Master darks exposure must be positive and finite");
+        }
 
         let gains = get(&self.gain, cam_opts.frame.gain);
         let offsets = get(&self.offset, cam_opts.frame.offset as f64);
@@ -416,4 +427,20 @@ impl Mode for DarkCreationMode {
         Ok(result)
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::multiple_of_5;
+
+    #[test]
+    fn multiple_of_5_rounds_up_and_saturates() {
+        assert_eq!(multiple_of_5(0), 0);
+        assert_eq!(multiple_of_5(1), 5);
+        assert_eq!(multiple_of_5(4), 5);
+        assert_eq!(multiple_of_5(5), 5);
+        assert_eq!(multiple_of_5(6), 10);
+        // usize::MAX is divisible by 5 on 32- and 64-bit targets
+        assert_eq!(multiple_of_5(usize::MAX), usize::MAX);
+    }
 }
