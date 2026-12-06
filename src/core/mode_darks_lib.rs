@@ -34,6 +34,214 @@ pub struct MasterFileCreationProgramItem {
     pub crop:        Crop,
 }
 
+pub fn multiple_of_5(v: usize) -> usize {
+    ((v + 4) / 5) * 5
+}
+
+impl DefectPixelsOptions {
+    pub fn create_program(
+        &self,
+        cam_opts: &CamOptions,
+        camera:   &Arc<dyn Camera + Send + Sync>,
+    ) -> eyre::Result<Vec<MasterFileCreationProgramItem>> {
+        let mut result = Vec::new();
+
+        let mut binnings = self.binning.get_binnings();
+        if binnings.is_empty() { binnings.push( cam_opts.frame.binning); }
+        let mut crops = self.crop.get_crops();
+        if crops.is_empty() { crops.push(cam_opts.frame.crop); }
+
+        let temperature = if camera.is_cooler_supported()? {
+            if self.temperature_used {
+                Some(self.temperature)
+            } else if cam_opts.ctrl.enable_cooler {
+                Some(cam_opts.ctrl.temperature)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let exposure = if self.exposure_used { self.exposure } else { cam_opts.frame.exp_main };
+
+        let gain = if self.gain_used { self.gain } else {  cam_opts.frame.gain };
+        let offset = if self.offset_used { self.offset as i32 } else {  cam_opts.frame.offset };
+
+        for bin in &binnings {
+            for crop in &crops {
+                let frame_count = match self.frm_cnt_mode {
+                    FramesCountMode::Count => self.frames_count,
+                    FramesCountMode::Time => {
+                        let cnt = (60.0 * self.integr_time / exposure) as usize;
+                        multiple_of_5(cnt)
+                    }
+                };
+                if frame_count == 0 { continue; }
+                let item = MasterFileCreationProgramItem {
+                    count:      frame_count,
+                    binning:    *bin,
+                    crop:       *crop,
+                    temperature,
+                    exposure,
+                    gain,
+                    offset,
+                };
+                result.push(item);
+            }
+        }
+
+        Ok(result)
+    }
+}
+
+impl MasterDarksOptions {
+    pub fn create_program(
+        &self,
+        cam_opts: &CamOptions,
+        camera:   &Arc<dyn Camera + Send + Sync>,
+    ) -> eyre::Result<Vec<MasterFileCreationProgramItem>> {
+        let mut result = Vec::new();
+
+        let mut temperatures = Vec::new();
+        if camera.is_cooler_supported()? {
+            if self.temperature.used && !self.temperature.values.is_empty() {
+                for t in &self.temperature.values {
+                    temperatures.push(Some(*t));
+                }
+            } else if cam_opts.ctrl.enable_cooler {
+                temperatures.push(Some(cam_opts.ctrl.temperature));
+            }
+        }
+        if temperatures.is_empty() {
+            temperatures.push(None);
+        }
+
+        let get = |item: &ValuesItem, default: f64| -> Vec<f64> {
+            let mut values = Vec::new();
+            if item.used && !item.values.is_empty() {
+                values.extend_from_slice(&item.values);
+            } else {
+                values.push(default);
+            }
+            values
+        };
+
+        let exposures = get(&self.exposure, cam_opts.frame.exp_main);
+
+        let gains = get(&self.gain, cam_opts.frame.gain);
+        let offsets = get(&self.offset, cam_opts.frame.offset as f64);
+        let mut binnings = self.binning.get_binnings();
+        if binnings.is_empty() { binnings.push( cam_opts.frame.binning); }
+        let mut crops = self.crop.get_crops();
+        if crops.is_empty() { crops.push(cam_opts.frame.crop); }
+
+        for t in &temperatures {
+            for bin in &binnings {
+                for crop in &crops {
+                    for exp in &exposures {
+                        for gain in &gains {
+                            for offset in &offsets {
+                                let mut frame_count = match self.frm_cnt_mode {
+                                    FramesCountMode::Count =>
+                                        self.frames_count,
+                                    FramesCountMode::Time =>
+                                        (60.0 * self.integr_time / *exp) as usize,
+                                };
+                                if frame_count == 0 { continue; }
+
+                                if self.frm_cnt_mode == FramesCountMode::Time
+                                && self.min_count_en
+                                && frame_count < self.min_count {
+                                    frame_count = self.min_count;
+                                }
+
+                                let item = MasterFileCreationProgramItem {
+                                    count:       multiple_of_5(frame_count),
+                                    temperature: *t,
+                                    exposure:    *exp,
+                                    gain:        *gain,
+                                    offset:      *offset as i32,
+                                    binning:     *bin,
+                                    crop:        *crop,
+                                };
+                                result.push(item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+}
+
+impl MasterBiasesOptions {
+    pub fn create_program(
+        &self,
+        cam_opts: &CamOptions,
+        camera:   &Arc<dyn Camera + Send + Sync>,
+    ) -> eyre::Result<Vec<MasterFileCreationProgramItem>> {
+        let mut result = Vec::new();
+
+        let mut temperatures = Vec::new();
+        if camera.is_cooler_supported()? {
+            if self.temperature.used && !self.temperature.values.is_empty() {
+                for t in &self.temperature.values {
+                    temperatures.push(Some(*t));
+                }
+            } else if cam_opts.ctrl.enable_cooler {
+                temperatures.push(Some(cam_opts.ctrl.temperature));
+            }
+        }
+
+        if temperatures.is_empty() {
+            temperatures.push(None);
+        }
+
+        let get = |item: &ValuesItem, default: f64| -> Vec<f64> {
+            let mut values = Vec::new();
+            if item.used && !item.values.is_empty() {
+                values.extend_from_slice(&item.values);
+            } else {
+                values.push(default);
+            }
+            values
+        };
+
+        let gains = get(&self.gain, cam_opts.frame.gain);
+        let offsets = get(&self.offset, cam_opts.frame.offset as f64);
+        let mut binnings = self.binning.get_binnings();
+        if binnings.is_empty() { binnings.push( cam_opts.frame.binning); }
+        let mut crops = self.crop.get_crops();
+        if crops.is_empty() { crops.push(cam_opts.frame.crop); }
+
+        for t in &temperatures {
+            for bin in &binnings {
+                for crop in &crops {
+                    for gain in &gains {
+                        for offset in &offsets {
+                            let item = MasterFileCreationProgramItem {
+                                count:       self.frames_count,
+                                temperature: *t,
+                                exposure:    self.exposure,
+                                gain:        *gain,
+                                offset:      *offset as i32,
+                                binning:     *bin,
+                                crop:        *crop,
+                            };
+                            result.push(item);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(result)
+    }
+}
+
 pub struct DarkCreationMode {
     camera:      Arc<dyn Camera + Send + Sync>,
     mode:        DarkLibMode,

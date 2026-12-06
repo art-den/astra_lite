@@ -12,9 +12,10 @@ use super::{
 use crate::core::events::Event;
 use crate::hal::FrameType;
 use crate::options::{
-    AscomAlpacaOptions, CalibrOptions, CamCtrlOptions, ExtGuiderOptions,
-    FocuserOptions, FrameOptions, GuidingOptions, IndiOptions, LiveStackingOptions,
-    MainCamGuidingOptions, MountOptions, PreviewOptions, PlateSolverOptions,
+    AscomAlpacaOptions, CalibrOptions, CamCtrlOptions, DarksLibraryOptions,
+    DefectPixelsOptions, ExtGuiderOptions, FocuserOptions, FrameOptions, GuidingOptions,
+    IndiOptions, LiveStackingOptions, MainCamGuidingOptions, MasterDarksOptions,
+    MasterBiasesOptions, MountOptions, PreviewOptions, PlateSolverOptions,
     PlateSolverType, PolarAlignDir, PolarAlignOptions, QualityOptions, RawFrameOptions,
     SiteOptions, TelescopeOptions,
 };
@@ -196,6 +197,29 @@ impl CalibrOptionPatch {
         opt_field!(self, target, changed, flat_frame_en);
         opt_field!(self, target, changed, flat_frame_fname);
         opt_field!(self, target, changed, hot_pixels);
+        changed
+    }
+}
+
+/// The darks library panel is the only writer of these sections, so a patch
+/// replaces a whole section instead of carrying every leaf field as `Option`.
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DarksLibraryOptionPatch {
+    pub defect_pixels: Option<DefectPixelsOptions>,
+    pub master_darks:  Option<MasterDarksOptions>,
+    pub master_biases: Option<MasterBiasesOptions>,
+    pub cur_tab_page:  Option<i32>,
+}
+
+impl DarksLibraryOptionPatch {
+    pub fn apply(&self, target: &mut DarksLibraryOptions) -> bool {
+        let mut changed = false;
+        opt_field!(self, target, changed, defect_pixels);
+        opt_field!(self, target, changed, master_darks);
+        opt_field!(self, target, changed, master_biases);
+        opt_field!(self, target, changed, cur_tab_page);
         changed
     }
 }
@@ -545,6 +569,7 @@ pub enum OptionPatch {
     CamCtrl(CamCtrlOptionPatch),
     CamFrame(FrameOptionPatch),
     Calibr(CalibrOptionPatch),
+    DarksLibrary(DarksLibraryOptionPatch),
     RawFrames(RawFrameOptionPatch),
     #[serde(rename = "live")]
     LiveStacking(LiveStackingOptionPatch),
@@ -577,6 +602,7 @@ impl OptionPatch {
             Self::CamCtrl(p)     => p.apply(&mut options.cam.ctrl, events),
             Self::CamFrame(p)    => p.apply(&mut options.cam.frame, events),
             Self::Calibr(p)      => p.apply(&mut options.calibr),
+            Self::DarksLibrary(p) => p.apply(&mut options.darks_library),
             Self::RawFrames(p)   => p.apply(&mut options.raw_frames),
             Self::LiveStacking(p) => p.apply(&mut options.live),
             Self::Quality(p)     => p.apply(&mut options.quality),
@@ -772,5 +798,48 @@ mod tests {
         // Equal value: no event
         let patch = OptionPatch::CamLiveView(false);
         assert!(apply_collect(&patch, &mut options).is_empty());
+    }
+
+    #[test]
+    fn darks_library_whole_section_patch() {
+        let mut options = Options::default();
+
+        let patch = OptionPatch::DarksLibrary(DarksLibraryOptionPatch {
+            master_darks: Some(MasterDarksOptions {
+                frames_count: 50,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(patch.apply(&mut options, &mut Vec::new()));
+        assert_eq!(options.darks_library.master_darks.frames_count, 50);
+        // Unspecified sections keep their values
+        assert_eq!(options.darks_library.master_biases.frames_count,
+            MasterBiasesOptions::default().frames_count);
+
+        // Equal whole section: no change
+        let patch = OptionPatch::DarksLibrary(DarksLibraryOptionPatch {
+            master_darks: Some(options.darks_library.master_darks.clone()),
+            ..Default::default()
+        });
+        assert!(!patch.apply(&mut options, &mut Vec::new()));
+    }
+
+    #[test]
+    fn darks_library_patch_serde_roundtrip() {
+        let patch = OptionPatch::DarksLibrary(DarksLibraryOptionPatch {
+            master_darks: Some(MasterDarksOptions {
+                frames_count: 50,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&patch).unwrap();
+        let back: OptionPatch = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, patch);
+        // Unset sections are skipped
+        assert!(json.contains("darks_library"));
+        assert!(json.contains("master_darks"));
+        assert!(!json.contains("defect_pixels"));
     }
 }

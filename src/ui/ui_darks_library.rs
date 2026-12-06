@@ -4,21 +4,15 @@ use itertools::Itertools;
 use macros::FromBuilder;
 use serde::{Deserialize, Serialize};
 use crate::{
-    core::{commands::{Command, ModeStart}, engine::*, events::*, mode_darks_lib::*}, hal::Camera, image::info::seconds_to_total_time_str, options::*, utils::io_utils::*
+    core::{commands::{Command, ModeStart}, engine::*, events::*, mode_darks_lib::*}, image::info::seconds_to_total_time_str, options::*, utils::io_utils::*
 };
 
-use super::{gtk_utils::*, module::*};
+use super::{gtk_utils::*, module::*, utils::ExclusiveCaller};
 
 pub fn init_ui(
     window: &gtk::ApplicationWindow,
     engine:   &Arc<Engine>,
 ) -> Rc<dyn UiModule> {
-    let mut ui_options = UiOptions::default();
-    exec_and_show_error(Some(window), || {
-        load_json_from_config_file(&mut ui_options, DarksLibraryUI::CONF_FN)?;
-        Ok(())
-    });
-
     let builder = gtk::Builder::from_string(include_str!(r"resources/darks_lib.ui"));
 
     let widgets = Widgets {
@@ -32,421 +26,32 @@ pub fn init_ui(
         widgets,
         window:     window.clone(),
         engine:     Arc::clone(engine),
-        ui_options: RefCell::new(ui_options),
+        excl:       ExclusiveCaller::new(),
+        ui_options: RefCell::new(UiOptions::default()),
     });
 
     obj.init_widgets();
     obj.load_options();
-    obj.show_options();
     obj.connect_widgets_events();
     obj.connect_core_events();
-    obj.show_info();
-
     obj.correct_widgets_enable_state();
 
     obj
 }
 
 
-fn multiple_of_5(v: usize) -> usize {
-    ((v + 4) / 5) * 5
+fn parse_values(text: &str) -> Vec<f64> {
+    text.split(" ")
+        .map(|t| t.parse::<f64>())
+        .filter_map(|v| v.ok())
+        .collect()
 }
 
-#[derive(Serialize, Default, Deserialize, Debug, PartialEq, Eq)]
-enum FramesCountMode {
-    Count,
-    #[default]
-    Time,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct BinningOptions {
-    used:   bool,
-    bin1x1: bool,
-    bin2x2: bool,
-    bin4x4: bool,
-}
-
-impl Default for BinningOptions {
-    fn default() -> Self {
-        Self {
-            used:   false,
-            bin1x1: true,
-            bin2x2: false,
-            bin4x4: false
-        }
+fn get_values(chb: &gtk::CheckButton, entry: &gtk::Entry) -> ValuesItem {
+    ValuesItem {
+        used:   chb.is_active(),
+        values: parse_values(&entry.text()),
     }
-}
-
-impl BinningOptions {
-    fn get_binnings(&self) -> Vec<Binning> {
-        let mut result = Vec::new();
-        if self.used {
-            if self.bin1x1 { result.push(Binning::Orig); }
-            if self.bin2x2 { result.push(Binning::Bin2); }
-            if self.bin4x4 { result.push(Binning::Bin4); }
-        }
-        result
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct CropOptions {
-    used:    bool,
-    crop100: bool,
-    crop75:  bool,
-    crop50:  bool,
-    crop33:  bool,
-    crop25:  bool,
-}
-
-impl Default for CropOptions {
-    fn default() -> Self {
-        Self {
-            used:    false,
-            crop100: true,
-            crop75:  false,
-            crop50:  false,
-            crop33:  false,
-            crop25:  false
-        }
-    }
-}
-
-impl CropOptions {
-    fn get_crops(&self) -> Vec<Crop> {
-        let mut result = Vec::new();
-        if self.used {
-            if self.crop100 { result.push(Crop::None); }
-            if self.crop75 { result.push(Crop::P75); }
-            if self.crop50 { result.push(Crop::P50); }
-            if self.crop33 { result.push(Crop::P33); }
-            if self.crop25 { result.push(Crop::P25); }
-        }
-        result
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct DefectPixelsOptions {
-    frm_cnt_mode:     FramesCountMode,
-    frames_count:     usize,
-    integr_time:      f64, // minutes
-    temperature_used: bool,
-    temperature:      f64,
-    exposure_used:    bool,
-    exposure:         f64,
-    gain_used:        bool,
-    gain:             f64,
-    offset_used:      bool,
-    offset:           f64,
-    binning:          BinningOptions,
-    crop:             CropOptions,
-}
-
-impl Default for DefectPixelsOptions {
-    fn default() -> Self {
-        Self {
-            frm_cnt_mode:     FramesCountMode::default(),
-            frames_count:     18,
-            integr_time:      15.0,
-            temperature_used: false,
-            temperature:      5.0,
-            exposure_used:    false,
-            exposure:         30.0,
-            gain_used:        false,
-            gain:             100.0,
-            offset_used:      false,
-            offset:           100.0,
-            binning:          BinningOptions::default(),
-            crop:             CropOptions::default(),
-        }
-    }
-}
-
-impl DefectPixelsOptions {
-    fn create_program(
-        &self,
-        cam_opts: &CamOptions,
-        camera:   &Arc<dyn Camera + Send + Sync>,
-    ) -> eyre::Result<Vec<MasterFileCreationProgramItem>> {
-        let mut result = Vec::new();
-
-        let mut binnings = self.binning.get_binnings();
-        if binnings.is_empty() { binnings.push( cam_opts.frame.binning); }
-        let mut crops = self.crop.get_crops();
-        if crops.is_empty() { crops.push(cam_opts.frame.crop); }
-
-        let temperature = if camera.is_cooler_supported()? {
-            if self.temperature_used {
-                Some(self.temperature)
-            } else if cam_opts.ctrl.enable_cooler {
-                Some(cam_opts.ctrl.temperature)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let exposure = if self.exposure_used { self.exposure } else { cam_opts.frame.exp_main };
-
-        let gain = if self.gain_used { self.gain } else {  cam_opts.frame.gain };
-        let offset = if self.offset_used { self.offset as i32 } else {  cam_opts.frame.offset };
-
-        for bin in &binnings {
-            for crop in &crops {
-                let frame_count = match self.frm_cnt_mode {
-                    FramesCountMode::Count => self.frames_count,
-                    FramesCountMode::Time => {
-                        let cnt = (60.0 * self.integr_time / exposure) as usize;
-                        multiple_of_5(cnt)
-                    }
-                };
-                if frame_count == 0 { continue; }
-                let item = MasterFileCreationProgramItem {
-                    count:      frame_count,
-                    binning:    *bin,
-                    crop:       *crop,
-                    temperature,
-                    exposure,
-                    gain,
-                    offset,
-                };
-                result.push(item);
-            }
-        }
-
-        Ok(result)
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Default)]
-#[serde(default)]
-struct ValuesItem {
-    used:   bool,
-    values: Vec<f64>,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct MasterDarksOptions {
-    frm_cnt_mode: FramesCountMode,
-    frames_count: usize,
-    integr_time:  f64, // minutes
-    temperature:  ValuesItem,
-    exposure:     ValuesItem,
-    gain:         ValuesItem,
-    offset:       ValuesItem,
-    binning:      BinningOptions,
-    crop:         CropOptions,
-    min_count_en: bool,
-    min_count:    usize,
-}
-
-impl Default for MasterDarksOptions {
-    fn default() -> Self {
-        Self {
-            frm_cnt_mode: FramesCountMode::default(),
-            frames_count: 30,
-            integr_time:  60.0,
-            temperature:  ValuesItem::default(),
-            exposure:     ValuesItem::default(),
-            gain:         ValuesItem::default(),
-            offset:       ValuesItem::default(),
-            binning:      BinningOptions::default(),
-            crop:         CropOptions::default(),
-            min_count_en: true,
-            min_count:    60,
-        }
-    }
-}
-
-impl MasterDarksOptions {
-    fn create_program(
-        &self,
-        cam_opts: &CamOptions,
-        camera:   &Arc<dyn Camera + Send + Sync>,
-    ) -> eyre::Result<Vec<MasterFileCreationProgramItem>> {
-        let mut result = Vec::new();
-
-        let mut temperatures = Vec::new();
-        if camera.is_cooler_supported()? {
-            if self.temperature.used && !self.temperature.values.is_empty() {
-                for t in &self.temperature.values {
-                    temperatures.push(Some(*t));
-                }
-            } else if cam_opts.ctrl.enable_cooler {
-                temperatures.push(Some(cam_opts.ctrl.temperature));
-            }
-        }
-        if temperatures.is_empty() {
-            temperatures.push(None);
-        }
-
-        let get = |item: &ValuesItem, default: f64| -> Vec<f64> {
-            let mut values = Vec::new();
-            if item.used && !item.values.is_empty() {
-                values.extend_from_slice(&item.values);
-            } else {
-                values.push(default);
-            }
-            values
-        };
-
-        let exposures = get(&self.exposure, cam_opts.frame.exp_main);
-
-        let gains = get(&self.gain, cam_opts.frame.gain);
-        let offsets = get(&self.offset, cam_opts.frame.offset as f64);
-        let mut binnings = self.binning.get_binnings();
-        if binnings.is_empty() { binnings.push( cam_opts.frame.binning); }
-        let mut crops = self.crop.get_crops();
-        if crops.is_empty() { crops.push(cam_opts.frame.crop); }
-
-        for t in &temperatures {
-            for bin in &binnings {
-                for crop in &crops {
-                    for exp in &exposures {
-                        for gain in &gains {
-                            for offset in &offsets {
-                                let mut frame_count = match self.frm_cnt_mode {
-                                    FramesCountMode::Count =>
-                                        self.frames_count,
-                                    FramesCountMode::Time =>
-                                        (60.0 * self.integr_time / *exp) as usize,
-                                };
-                                if frame_count == 0 { continue; }
-
-                                if self.frm_cnt_mode == FramesCountMode::Time
-                                && self.min_count_en
-                                && frame_count < self.min_count {
-                                    frame_count = self.min_count;
-                                }
-
-                                let item = MasterFileCreationProgramItem {
-                                    count:       multiple_of_5(frame_count),
-                                    temperature: *t,
-                                    exposure:    *exp,
-                                    gain:        *gain,
-                                    offset:      *offset as i32,
-                                    binning:     *bin,
-                                    crop:        *crop,
-                                };
-                                result.push(item);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(result)
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-#[serde(default)]
-struct MasterBiasesOptions {
-    frames_count: usize,
-    temperature:  ValuesItem,
-    exposure:     f64,
-    gain:         ValuesItem,
-    offset:       ValuesItem,
-    binning:      BinningOptions,
-    crop:         CropOptions,
-}
-
-impl Default for MasterBiasesOptions {
-    fn default() -> Self {
-        Self {
-            frames_count: 60,
-            temperature:  ValuesItem::default(),
-            exposure:     0.0001,
-            gain:         ValuesItem::default(),
-            offset:       ValuesItem::default(),
-            binning:      BinningOptions::default(),
-            crop:         CropOptions::default(),
-        }
-    }
-}
-
-impl MasterBiasesOptions {
-    fn create_program(
-        &self,
-        cam_opts: &CamOptions,
-        camera:   &Arc<dyn Camera + Send + Sync>,
-    ) -> eyre::Result<Vec<MasterFileCreationProgramItem>> {
-        let mut result = Vec::new();
-
-        let mut temperatures = Vec::new();
-        if camera.is_cooler_supported()? {
-            if self.temperature.used && !self.temperature.values.is_empty() {
-                for t in &self.temperature.values {
-                    temperatures.push(Some(*t));
-                }
-            } else if cam_opts.ctrl.enable_cooler {
-                temperatures.push(Some(cam_opts.ctrl.temperature));
-            }
-        }
-
-        if temperatures.is_empty() {
-            temperatures.push(None);
-        }
-
-        let get = |item: &ValuesItem, default: f64| -> Vec<f64> {
-            let mut values = Vec::new();
-            if item.used && !item.values.is_empty() {
-                values.extend_from_slice(&item.values);
-            } else {
-                values.push(default);
-            }
-            values
-        };
-
-        let gains = get(&self.gain, cam_opts.frame.gain);
-        let offsets = get(&self.offset, cam_opts.frame.offset as f64);
-        let mut binnings = self.binning.get_binnings();
-        if binnings.is_empty() { binnings.push( cam_opts.frame.binning); }
-        let mut crops = self.crop.get_crops();
-        if crops.is_empty() { crops.push(cam_opts.frame.crop); }
-
-        for t in &temperatures {
-            for bin in &binnings {
-                for crop in &crops {
-                    for gain in &gains {
-                        for offset in &offsets {
-                            let item = MasterFileCreationProgramItem {
-                                count:       self.frames_count,
-                                temperature: *t,
-                                exposure:    self.exposure,
-                                gain:        *gain,
-                                offset:      *offset as i32,
-                                binning:     *bin,
-                                crop:        *crop,
-                            };
-                            result.push(item);
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(result)
-    }
-}
-
-
-#[derive(Serialize, Deserialize, Debug, Default)]
-#[serde(default)]
-struct UiOptions {
-    defect_pixels: DefectPixelsOptions,
-    master_darks:  MasterDarksOptions,
-    master_biases: MasterBiasesOptions,
-    cur_tab_page:  i32,
-    expanded:      bool,
 }
 
 #[derive(FromBuilder)]
@@ -555,10 +160,19 @@ struct Widgets {
     biases: BiasesWidgets,
 }
 
+#[derive(Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
+struct UiOptions {
+    expanded: bool,
+}
+
 pub struct DarksLibraryUI {
     widgets:    Widgets,
     window:     gtk::ApplicationWindow,
     engine:     Arc<Engine>,
+    // Suppresses the ChangeOptions patches sent by reentrant widget signals
+    // during the programmatic population in `show_options`
+    excl:       ExclusiveCaller,
     ui_options: RefCell<UiOptions>,
 }
 
@@ -571,10 +185,20 @@ impl Drop for DarksLibraryUI {
 impl UiModule for DarksLibraryUI {
     fn show_options(&self, options: &Options) {
         self.widgets.common.fch_dark_library.set_filename(&options.calibr.dark_library_path);
+
+        self.excl.exec(|| {
+            self.apply_options_to_widgets(&options.darks_library);
+        });
+
+        // The caller already holds the options read lock: pass it in to avoid
+        // a recursive `read()` (deadlock when a writer is waiting)
+        self.show_info_impl(options);
+        self.correct_widgets_enable_state();
     }
 
     fn get_options(&self, options: &mut Options) {
         options.calibr.dark_library_path = self.widgets.common.fch_dark_library.filename().unwrap_or_default();
+        self.get_library_options(&mut options.darks_library);
     }
 
     fn panels(&self) -> Vec<Panel> {
@@ -591,7 +215,6 @@ impl UiModule for DarksLibraryUI {
     }
 
     fn on_app_closing(&self) {
-        self.get_options();
         let ui_options = self.ui_options.borrow();
         _ = save_json_to_config::<UiOptions>(&ui_options, Self::CONF_FN);
         drop(ui_options);
@@ -638,17 +261,8 @@ impl DarksLibraryUI {
         });
     }
 
-    fn save_options(&self) {
-        let ui_options = self.ui_options.borrow();
-        exec_and_show_error(Some(&self.window), || {
-            save_json_to_config(&*ui_options, Self::CONF_FN)?;
-            Ok(())
-        });
-    }
-
-    fn show_options(&self) {
+    fn apply_options_to_widgets(&self, o: &DarksLibraryOptions) {
         let widgets = &self.widgets;
-        let ui_options = self.ui_options.borrow();
 
         let show_values = |chb: &gtk::CheckButton, entry: &gtk::Entry, item: &ValuesItem| {
             chb.set_active(item.used);
@@ -659,12 +273,12 @@ impl DarksLibraryUI {
             entry.set_text(&text);
         };
 
-        widgets.common.nb_modes.set_page(ui_options.cur_tab_page);
+        widgets.common.nb_modes.set_page(o.cur_tab_page);
 
         // Defect pixels
 
         let dp_w = &widgets.dp;
-        let dp_o = &ui_options.defect_pixels;
+        let dp_o = &o.defect_pixels;
 
         dp_w.rbtn_def_frames_cnt.set_active(dp_o.frm_cnt_mode == FramesCountMode::Count);
         dp_w.rbtn_def_integr_time.set_active(dp_o.frm_cnt_mode == FramesCountMode::Time);
@@ -693,7 +307,7 @@ impl DarksLibraryUI {
         // Dark library
 
         let dark_w = &widgets.darks;
-        let dark_o = &ui_options.master_darks;
+        let dark_o = &o.master_darks;
 
         show_values(&dark_w.chb_dark_temp, &dark_w.e_dark_temp, &dark_o.temperature);
         show_values(&dark_w.chb_dark_exp, &dark_w.e_dark_exp, &dark_o.exposure);
@@ -720,7 +334,7 @@ impl DarksLibraryUI {
         // Biases library
 
         let bias_w = &widgets.biases;
-        let bias_o = &ui_options.master_biases;
+        let bias_o = &o.master_biases;
 
         show_values(&bias_w.chb_bias_temp, &bias_w.e_bias_temp, &bias_o.temperature);
         show_values(&bias_w.chb_bias_gain, &bias_w.e_bias_gain, &bias_o.gain);
@@ -740,217 +354,245 @@ impl DarksLibraryUI {
         bias_w.chb_bias_crop25.set_active(bias_o.crop.crop25);
     }
 
-    fn get_options(&self) {
-        let widgets = &self.widgets;
-        let ui_options = &mut *self.ui_options.borrow_mut();
+    fn get_library_options(&self, o: &mut DarksLibraryOptions) {
+        o.defect_pixels = self.collect_defect_pixels();
+        o.master_darks  = self.collect_master_darks();
+        o.master_biases = self.collect_master_biases();
+        o.cur_tab_page  = self.widgets.common.nb_modes.page();
+    }
 
-        let get_values = |chb: &gtk::CheckButton, entry: &gtk::Entry| -> ValuesItem {
-            let values: Vec<f64> = entry.text()
-                .split(" ")
-                .map(|t| t.parse::<f64>())
-                .filter_map(|v| v.ok())
-                .collect();
-            ValuesItem {
-                used: chb.is_active(),
-                values
-            }
-        };
+    fn collect_options(&self) -> DarksLibraryOptions {
+        let mut o = DarksLibraryOptions::default();
+        self.get_library_options(&mut o);
+        o
+    }
 
-        ui_options.cur_tab_page = widgets.common.nb_modes.page();
+    fn collect_defect_pixels(&self) -> DefectPixelsOptions {
+        let w = &self.widgets.dp;
 
-        // Defect pixels
+        DefectPixelsOptions {
+            frm_cnt_mode:
+                if w.rbtn_def_frames_cnt.is_active() {
+                    FramesCountMode::Count
+                } else if w.rbtn_def_integr_time.is_active() {
+                    FramesCountMode::Time
+                } else {
+                    unreachable!();
+                },
+            frames_count: multiple_of_5(w.spb_def_cnt.value() as usize),
+            integr_time: w.spb_def_integr.value(),
+            temperature_used: w.chb_def_temp.is_active(),
+            temperature: w.spb_def_temp.value(),
+            exposure_used: w.chb_def_exp.is_active(),
+            exposure: w.spb_def_exp.value(),
+            gain_used: w.chb_def_gain.is_active(),
+            gain: w.spb_def_gain.value(),
+            offset_used: w.chb_def_offs.is_active(),
+            offset: w.spb_def_offs.value(),
+            binning: BinningOptions {
+                used: w.chb_def_bin.is_active(),
+                bin1x1: w.chb_def_bin1x1.is_active(),
+                bin2x2: w.chb_def_bin2x2.is_active(),
+                bin4x4: w.chb_def_bin4x4.is_active(),
+            },
+            crop: CropOptions {
+                used: w.chb_def_crop.is_active(),
+                crop100: w.chb_def_crop100.is_active(),
+                crop75: w.chb_def_crop75.is_active(),
+                crop50: w.chb_def_crop50.is_active(),
+                crop33: w.chb_def_crop33.is_active(),
+                crop25: w.chb_def_crop25.is_active(),
+            },
+        }
+    }
 
-        let dp_w = &widgets.dp;
-        let dp_o = &mut ui_options.defect_pixels;
+    fn collect_master_darks(&self) -> MasterDarksOptions {
+        let w = &self.widgets.darks;
 
-        dp_o.frm_cnt_mode =
-            if dp_w.rbtn_def_frames_cnt.is_active() {
-                FramesCountMode::Count
-            } else if dp_w.rbtn_def_integr_time.is_active() {
-                FramesCountMode::Time
-            } else {
-                unreachable!();
-            };
+        MasterDarksOptions {
+            frm_cnt_mode:
+                if w.rbtn_dark_frames_cnt.is_active() {
+                    FramesCountMode::Count
+                } else if w.rbtn_dark_integr_time.is_active() {
+                    FramesCountMode::Time
+                } else {
+                    unreachable!();
+                },
+            frames_count: multiple_of_5(w.spb_dark_cnt.value() as usize),
+            integr_time: w.spb_dark_integr.value(),
+            temperature: get_values(&w.chb_dark_temp, &w.e_dark_temp),
+            exposure: get_values(&w.chb_dark_exp, &w.e_dark_exp),
+            gain: get_values(&w.chb_dark_gain, &w.e_dark_gain),
+            offset: get_values(&w.chb_dark_offset, &w.e_dark_offset),
+            binning: BinningOptions {
+                used: w.chb_dark_bin.is_active(),
+                bin1x1: w.chb_dark_bin1x1.is_active(),
+                bin2x2: w.chb_dark_bin2x2.is_active(),
+                bin4x4: w.chb_dark_bin4x4.is_active(),
+            },
+            crop: CropOptions {
+                used: w.chb_dark_crop.is_active(),
+                crop100: w.chb_dark_crop100.is_active(),
+                crop75: w.chb_dark_crop75.is_active(),
+                crop50: w.chb_dark_crop50.is_active(),
+                crop33: w.chb_dark_crop33.is_active(),
+                crop25: w.chb_dark_crop25.is_active(),
+            },
+            min_count_en: w.chb_min_count.is_active(),
+            min_count: multiple_of_5(w.spb_min_count.value().max(1.0).round() as usize),
+        }
+    }
 
-        dp_o.frames_count = dp_w.spb_def_cnt.value() as usize;
-        dp_o.integr_time = dp_w.spb_def_integr.value();
-        dp_o.temperature_used = dp_w.chb_def_temp.is_active();
-        dp_o.temperature = dp_w.spb_def_temp.value();
-        dp_o.exposure_used = dp_w.chb_def_exp.is_active();
-        dp_o.exposure = dp_w.spb_def_exp.value();
-        dp_o.gain_used = dp_w.chb_def_gain.is_active();
-        dp_o.gain = dp_w.spb_def_gain.value();
-        dp_o.offset_used = dp_w.chb_def_offs.is_active();
-        dp_o.offset = dp_w.spb_def_offs.value();
-        dp_o.binning.used = dp_w.chb_def_bin.is_active();
-        dp_o.binning.bin1x1 = dp_w.chb_def_bin1x1.is_active();
-        dp_o.binning.bin2x2 = dp_w.chb_def_bin2x2.is_active();
-        dp_o.binning.bin4x4 = dp_w.chb_def_bin4x4.is_active();
-        dp_o.crop.used = dp_w.chb_def_crop.is_active();
-        dp_o.crop.crop100 = dp_w.chb_def_crop100.is_active();
-        dp_o.crop.crop75 = dp_w.chb_def_crop75.is_active();
-        dp_o.crop.crop50 = dp_w.chb_def_crop50.is_active();
-        dp_o.crop.crop33 = dp_w.chb_def_crop33.is_active();
-        dp_o.crop.crop25 = dp_w.chb_def_crop25.is_active();
+    fn collect_master_biases(&self) -> MasterBiasesOptions {
+        let w = &self.widgets.biases;
 
-        // Dark library
-
-        let dark_w = &widgets.darks;
-        let dark_o = &mut ui_options.master_darks;
-
-        dark_o.frm_cnt_mode =
-            if dark_w.rbtn_dark_frames_cnt.is_active() {
-                FramesCountMode::Count
-            } else if dark_w.rbtn_dark_integr_time.is_active() {
-                FramesCountMode::Time
-            } else {
-                unreachable!();
-            };
-
-        dark_o.temperature = get_values(&dark_w.chb_dark_temp, &dark_w.e_dark_temp);
-        dark_o.exposure = get_values(&dark_w.chb_dark_exp, &dark_w.e_dark_exp);
-        dark_o.gain = get_values(&dark_w.chb_dark_gain, &dark_w.e_dark_gain);
-        dark_o.offset = get_values(&dark_w.chb_dark_offset, &dark_w.e_dark_offset);
-        dark_o.frames_count = dark_w.spb_dark_cnt.value() as usize;
-        dark_o.integr_time = dark_w.spb_dark_integr.value();
-        dark_o.binning.used = dark_w.chb_dark_bin.is_active();
-        dark_o.binning.bin1x1 = dark_w.chb_dark_bin1x1.is_active();
-        dark_o.binning.bin2x2 = dark_w.chb_dark_bin2x2.is_active();
-        dark_o.binning.bin4x4 = dark_w.chb_dark_bin4x4.is_active();
-        dark_o.crop.used = dark_w.chb_dark_crop.is_active();
-        dark_o.crop.crop100 = dark_w.chb_dark_crop100.is_active();
-        dark_o.crop.crop75 = dark_w.chb_dark_crop75.is_active();
-        dark_o.crop.crop50 = dark_w.chb_dark_crop50.is_active();
-        dark_o.crop.crop33 = dark_w.chb_dark_crop33.is_active();
-        dark_o.crop.crop25 = dark_w.chb_dark_crop25.is_active();
-        dark_o.min_count_en = dark_w.chb_min_count.is_active();
-        dark_o.min_count = dark_w.spb_min_count.value().max(1.0).round() as usize;
-
-        // Biases library
-
-        let bias_w = &widgets.biases;
-        let bias_o = &mut ui_options.master_biases;
-
-        bias_o.temperature = get_values(&bias_w.chb_bias_temp, &bias_w.e_bias_temp);
-        bias_o.gain = get_values(&bias_w.chb_bias_gain, &bias_w.e_bias_gain);
-        bias_o.offset = get_values(&bias_w.chb_bias_offset, &bias_w.e_bias_offset);
-
-        bias_o.frames_count = bias_w.spb_bias_cnt.value() as usize;
-        bias_o.exposure = bias_w.spb_bias_exp.value();
-        bias_o.binning.used = bias_w.chb_bias_bin.is_active();
-        bias_o.binning.bin1x1 = bias_w.chb_bias_bin1x1.is_active();
-        bias_o.binning.bin2x2 = bias_w.chb_bias_bin2x2.is_active();
-        bias_o.binning.bin4x4 = bias_w.chb_bias_bin4x4.is_active();
-        bias_o.crop.used = bias_w.chb_bias_crop.is_active();
-        bias_o.crop.crop100 = bias_w.chb_bias_crop100.is_active();
-        bias_o.crop.crop75 = bias_w.chb_bias_crop75.is_active();
-        bias_o.crop.crop50 = bias_w.chb_bias_crop50.is_active();
-        bias_o.crop.crop33 = bias_w.chb_bias_crop33.is_active();
-        bias_o.crop.crop25 = bias_w.chb_bias_crop25.is_active();
-
-        // Make sure the the frame count is a multiple of 5
-
-        ui_options.defect_pixels.frames_count = multiple_of_5(ui_options.defect_pixels.frames_count);
-        ui_options.master_darks.frames_count = multiple_of_5(ui_options.master_darks.frames_count);
-        ui_options.master_darks.min_count = multiple_of_5(ui_options.master_darks.min_count);
-        ui_options.master_biases.frames_count = multiple_of_5(ui_options.master_biases.frames_count);
+        MasterBiasesOptions {
+            frames_count: multiple_of_5(w.spb_bias_cnt.value() as usize),
+            temperature: get_values(&w.chb_bias_temp, &w.e_bias_temp),
+            exposure: w.spb_bias_exp.value(),
+            gain: get_values(&w.chb_bias_gain, &w.e_bias_gain),
+            offset: get_values(&w.chb_bias_offset, &w.e_bias_offset),
+            binning: BinningOptions {
+                used: w.chb_bias_bin.is_active(),
+                bin1x1: w.chb_bias_bin1x1.is_active(),
+                bin2x2: w.chb_bias_bin2x2.is_active(),
+                bin4x4: w.chb_bias_bin4x4.is_active(),
+            },
+            crop: CropOptions {
+                used: w.chb_bias_crop.is_active(),
+                crop100: w.chb_bias_crop100.is_active(),
+                crop75: w.chb_bias_crop75.is_active(),
+                crop50: w.chb_bias_crop50.is_active(),
+                crop33: w.chb_bias_crop33.is_active(),
+                crop25: w.chb_bias_crop25.is_active(),
+            },
+        }
     }
 
     fn connect_widgets_events(self: &Rc<Self>) {
-        let connect_checkbtn = |checkbox: &gtk::CheckButton| {
+        type CollectPatch = fn(&DarksLibraryUI) -> OptionPatch;
+
+        let collect_dp = |ui: &DarksLibraryUI| OptionPatch::DarksLibrary(DarksLibraryOptionPatch {
+            defect_pixels: Some(ui.collect_defect_pixels()),
+            ..Default::default()
+        });
+        let collect_dark = |ui: &DarksLibraryUI| OptionPatch::DarksLibrary(DarksLibraryOptionPatch {
+            master_darks: Some(ui.collect_master_darks()),
+            ..Default::default()
+        });
+        let collect_bias = |ui: &DarksLibraryUI| OptionPatch::DarksLibrary(DarksLibraryOptionPatch {
+            master_biases: Some(ui.collect_master_biases()),
+            ..Default::default()
+        });
+
+        let connect_checkbtn = |checkbox: &gtk::CheckButton, collect: CollectPatch| {
             checkbox.connect_active_notify(clone!(@weak self as self_ => move |_| {
-                self_.get_options();
-                self_.show_info();
-                self_.correct_widgets_enable_state();
+                self_.excl.exec(|| {
+                    let patch = collect(&self_);
+                    self_.engine.exec_command(Command::ChangeOptions(patch));
+                    self_.show_info();
+                    self_.correct_widgets_enable_state();
+                });
             }));
         };
 
-        let connect_spinbtn = |spb: &gtk::SpinButton| {
+        let connect_spinbtn = |spb: &gtk::SpinButton, collect: CollectPatch| {
             spb.connect_value_changed(clone!(@weak self as self_ => move |_| {
-                self_.get_options();
-                self_.show_info();
+                self_.excl.exec(|| {
+                    let patch = collect(&self_);
+                    self_.engine.exec_command(Command::ChangeOptions(patch));
+                    self_.show_info();
+                });
             }));
         };
 
-        let connect_radiobtn = |rb: &gtk::RadioButton| {
-            rb.connect_active_notify(clone!(@weak self as self_ => move |_| {
-                self_.get_options();
-                self_.show_info();
-                self_.correct_widgets_enable_state();
+        let connect_radiobtn = |rb: &gtk::RadioButton, collect: CollectPatch| {
+            rb.connect_active_notify(clone!(@weak self as self_ => move |rb| {
+                if rb.is_active() {
+                    self_.excl.exec(|| {
+                        let patch = collect(&self_);
+                        self_.engine.exec_command(Command::ChangeOptions(patch));
+                        self_.show_info();
+                        self_.correct_widgets_enable_state();
+                    });
+                }
             }));
         };
 
-        let connect_entry = |e: &gtk::Entry| {
+        let connect_entry = |e: &gtk::Entry, collect: CollectPatch| {
             e.connect_text_notify(clone!(@weak self as self_ => move |_| {
-                self_.get_options();
-                self_.show_info();
+                self_.excl.exec(|| {
+                    let patch = collect(&self_);
+                    self_.engine.exec_command(Command::ChangeOptions(patch));
+                    self_.show_info();
+                });
             }));
         };
 
         let def = &self.widgets.dp;
-        connect_radiobtn(&def.rbtn_def_frames_cnt);
-        connect_radiobtn(&def.rbtn_def_integr_time);
-        connect_spinbtn (&def.spb_def_cnt);
-        connect_spinbtn (&def.spb_def_integr);
-        connect_checkbtn(&def.chb_def_temp);
-        connect_spinbtn (&def.spb_def_temp);
-        connect_checkbtn(&def.chb_def_exp);
-        connect_spinbtn (&def.spb_def_exp);
-        connect_checkbtn(&def.chb_def_gain);
-        connect_spinbtn (&def.spb_def_gain);
-        connect_checkbtn(&def.chb_def_offs);
-        connect_spinbtn (&def.spb_def_offs);
-        connect_checkbtn(&def.chb_def_bin);
-        connect_checkbtn(&def.chb_def_bin1x1);
-        connect_checkbtn(&def.chb_def_bin2x2);
-        connect_checkbtn(&def.chb_def_bin4x4);
-        connect_checkbtn(&def.chb_def_crop);
-        connect_checkbtn(&def.chb_def_crop100);
-        connect_checkbtn(&def.chb_def_crop75);
-        connect_checkbtn(&def.chb_def_crop50);
-        connect_checkbtn(&def.chb_def_crop33);
-        connect_checkbtn(&def.chb_def_crop25);
+        connect_radiobtn(&def.rbtn_def_frames_cnt, collect_dp);
+        connect_radiobtn(&def.rbtn_def_integr_time, collect_dp);
+        connect_spinbtn (&def.spb_def_cnt, collect_dp);
+        connect_spinbtn (&def.spb_def_integr, collect_dp);
+        connect_checkbtn(&def.chb_def_temp, collect_dp);
+        connect_spinbtn (&def.spb_def_temp, collect_dp);
+        connect_checkbtn(&def.chb_def_exp, collect_dp);
+        connect_spinbtn (&def.spb_def_exp, collect_dp);
+        connect_checkbtn(&def.chb_def_gain, collect_dp);
+        connect_spinbtn (&def.spb_def_gain, collect_dp);
+        connect_checkbtn(&def.chb_def_offs, collect_dp);
+        connect_spinbtn (&def.spb_def_offs, collect_dp);
+        connect_checkbtn(&def.chb_def_bin, collect_dp);
+        connect_checkbtn(&def.chb_def_bin1x1, collect_dp);
+        connect_checkbtn(&def.chb_def_bin2x2, collect_dp);
+        connect_checkbtn(&def.chb_def_bin4x4, collect_dp);
+        connect_checkbtn(&def.chb_def_crop, collect_dp);
+        connect_checkbtn(&def.chb_def_crop100, collect_dp);
+        connect_checkbtn(&def.chb_def_crop75, collect_dp);
+        connect_checkbtn(&def.chb_def_crop50, collect_dp);
+        connect_checkbtn(&def.chb_def_crop33, collect_dp);
+        connect_checkbtn(&def.chb_def_crop25, collect_dp);
 
         let dark = &self.widgets.darks;
-        connect_radiobtn(&dark.rbtn_dark_frames_cnt);
-        connect_radiobtn(&dark.rbtn_dark_integr_time);
-        connect_spinbtn (&dark.spb_dark_cnt);
-        connect_spinbtn (&dark.spb_dark_integr);
-        connect_checkbtn(&dark.chb_dark_temp);
-        connect_entry   (&dark.e_dark_temp);
-        connect_checkbtn(&dark.chb_dark_exp);
-        connect_entry   (&dark.e_dark_exp);
-        connect_checkbtn(&dark.chb_dark_gain);
-        connect_entry   (&dark.e_dark_gain);
-        connect_checkbtn(&dark.chb_dark_offset);
-        connect_entry   (&dark.e_dark_offset);
-        connect_checkbtn(&dark.chb_dark_bin);
-        connect_checkbtn(&dark.chb_dark_bin1x1);
-        connect_checkbtn(&dark.chb_dark_bin2x2);
-        connect_checkbtn(&dark.chb_dark_bin4x4);
-        connect_checkbtn(&dark.chb_dark_crop);
-        connect_checkbtn(&dark.chb_dark_crop100);
-        connect_checkbtn(&dark.chb_dark_crop75);
-        connect_checkbtn(&dark.chb_dark_crop50);
-        connect_checkbtn(&dark.chb_dark_crop33);
-        connect_checkbtn(&dark.chb_dark_crop25);
-        connect_checkbtn(&dark.chb_min_count);
-        connect_spinbtn (&dark.spb_min_count);
+        connect_radiobtn(&dark.rbtn_dark_frames_cnt, collect_dark);
+        connect_radiobtn(&dark.rbtn_dark_integr_time, collect_dark);
+        connect_spinbtn (&dark.spb_dark_cnt, collect_dark);
+        connect_spinbtn (&dark.spb_dark_integr, collect_dark);
+        connect_checkbtn(&dark.chb_dark_temp, collect_dark);
+        connect_entry   (&dark.e_dark_temp, collect_dark);
+        connect_checkbtn(&dark.chb_dark_exp, collect_dark);
+        connect_entry   (&dark.e_dark_exp, collect_dark);
+        connect_checkbtn(&dark.chb_dark_gain, collect_dark);
+        connect_entry   (&dark.e_dark_gain, collect_dark);
+        connect_checkbtn(&dark.chb_dark_offset, collect_dark);
+        connect_entry   (&dark.e_dark_offset, collect_dark);
+        connect_checkbtn(&dark.chb_dark_bin, collect_dark);
+        connect_checkbtn(&dark.chb_dark_bin1x1, collect_dark);
+        connect_checkbtn(&dark.chb_dark_bin2x2, collect_dark);
+        connect_checkbtn(&dark.chb_dark_bin4x4, collect_dark);
+        connect_checkbtn(&dark.chb_dark_crop, collect_dark);
+        connect_checkbtn(&dark.chb_dark_crop100, collect_dark);
+        connect_checkbtn(&dark.chb_dark_crop75, collect_dark);
+        connect_checkbtn(&dark.chb_dark_crop50, collect_dark);
+        connect_checkbtn(&dark.chb_dark_crop33, collect_dark);
+        connect_checkbtn(&dark.chb_dark_crop25, collect_dark);
+        connect_checkbtn(&dark.chb_min_count, collect_dark);
+        connect_spinbtn (&dark.spb_min_count, collect_dark);
 
         let bias = &self.widgets.biases;
-        connect_checkbtn(&bias.chb_bias_temp);
-        connect_checkbtn(&bias.chb_bias_gain);
-        connect_checkbtn(&bias.chb_bias_offset);
-        connect_checkbtn(&bias.chb_bias_bin);
-        connect_checkbtn(&bias.chb_bias_bin1x1);
-        connect_checkbtn(&bias.chb_bias_bin2x2);
-        connect_checkbtn(&bias.chb_bias_bin4x4);
-        connect_checkbtn(&bias.chb_bias_crop);
-        connect_checkbtn(&bias.chb_bias_crop100);
-        connect_checkbtn(&bias.chb_bias_crop75);
-        connect_checkbtn(&bias.chb_bias_crop50);
-        connect_checkbtn(&bias.chb_bias_crop33);
-        connect_checkbtn(&bias.chb_bias_crop25);
+        connect_checkbtn(&bias.chb_bias_temp, collect_bias);
+        connect_checkbtn(&bias.chb_bias_gain, collect_bias);
+        connect_checkbtn(&bias.chb_bias_offset, collect_bias);
+        connect_checkbtn(&bias.chb_bias_bin, collect_bias);
+        connect_checkbtn(&bias.chb_bias_bin1x1, collect_bias);
+        connect_checkbtn(&bias.chb_bias_bin2x2, collect_bias);
+        connect_checkbtn(&bias.chb_bias_bin4x4, collect_bias);
+        connect_checkbtn(&bias.chb_bias_crop, collect_bias);
+        connect_checkbtn(&bias.chb_bias_crop100, collect_bias);
+        connect_checkbtn(&bias.chb_bias_crop75, collect_bias);
+        connect_checkbtn(&bias.chb_bias_crop50, collect_bias);
+        connect_checkbtn(&bias.chb_bias_crop33, collect_bias);
+        connect_checkbtn(&bias.chb_bias_crop25, collect_bias);
 
         self.widgets.common.fch_dark_library.connect_file_set(
             clone!(@weak self as self_ => move |fch| {
@@ -1056,21 +698,25 @@ impl DarksLibraryUI {
     }
 
     fn show_info(&self) {
-        let ui_options = self.ui_options.borrow();
-        let Some(camera) = self.engine.cur_devices.camera() else { return; };
         let options = self.engine.options.read().unwrap();
+        self.show_info_impl(&options);
+    }
 
-        let defect_pixels_program = ui_options.defect_pixels.create_program(&options.cam, &camera);
+    fn show_info_impl(&self, options: &Options) {
+        let snapshot = self.collect_options();
+        let Some(camera) = self.engine.cur_devices.camera() else { return; };
+
+        let defect_pixels_program = snapshot.defect_pixels.create_program(&options.cam, &camera);
         if let Ok(defect_pixels_program) = defect_pixels_program {
             self.show_program_info(&defect_pixels_program, &self.widgets.dp.l_def_info);
         };
 
-        let dark_library_program = ui_options.master_darks.create_program(&options.cam, &camera);
+        let dark_library_program = snapshot.master_darks.create_program(&options.cam, &camera);
         if let Ok(dark_library_program) = dark_library_program {
             self.show_program_info(&dark_library_program,  &self.widgets.darks.l_dark_info);
         }
 
-        let bias_library_program = ui_options.master_biases.create_program(&options.cam, &camera);
+        let bias_library_program = snapshot.master_biases.create_program(&options.cam, &camera);
         if let Ok(bias_library_program) = bias_library_program {
             self.show_program_info(&bias_library_program, &self.widgets.biases.l_bias_info);
         }
@@ -1098,21 +744,18 @@ impl DarksLibraryUI {
         exec_and_show_error(Some(&self.window), || {
             let camera = self.engine.cur_devices.camera_or_err()?;
 
-            self.get_options();
-            self.save_options();
-
             let options = self.engine.options.read().unwrap();
-            let ui_options = self.ui_options.borrow();
+            let snapshot = self.collect_options();
 
             let program = match mode {
                 DarkLibMode::DefectPixels =>
-                    ui_options.defect_pixels.create_program(&options.cam, &camera)?,
+                    snapshot.defect_pixels.create_program(&options.cam, &camera)?,
                 DarkLibMode::MasterDark =>
-                    ui_options.master_darks.create_program(&options.cam, &camera)?,
+                    snapshot.master_darks.create_program(&options.cam, &camera)?,
                 DarkLibMode::MasterBias =>
-                    ui_options.master_biases.create_program(&options.cam, &camera)?,
+                    snapshot.master_biases.create_program(&options.cam, &camera)?,
             };
-            drop(ui_options);
+            drop(snapshot);
             drop(options);
 
             self.engine.exec_command(Command::StartMode(ModeStart::CreatingDarkLibrary {

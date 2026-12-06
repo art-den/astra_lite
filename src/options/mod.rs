@@ -10,6 +10,9 @@ pub use camera::*;
 pub mod calibration;
 pub use calibration::*;
 
+pub mod darks_library;
+pub use darks_library::*;
+
 pub mod raw_frames;
 pub use raw_frames::*;
 
@@ -72,6 +75,7 @@ pub struct Options {
     pub cam:          CamOptions,
     pub sep_cam:      HashMap<String, SeparatedCamOptions>,
     pub calibr:       CalibrOptions,
+    pub darks_library: DarksLibraryOptions,
     pub raw_frames:   RawFrameOptions,
     pub live:         LiveStackingOptions,
     pub quality:      QualityOptions,
