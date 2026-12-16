@@ -1005,7 +1005,7 @@ impl CameraUi {
     fn show_ctrl_options(&self, options: &Options) {
         let ctrl = &self.widgets.ctrl;
         ctrl.chb_cooler.set_active(options.cam.ctrl.enable_cooler);
-        ctrl.spb_temp.set_value(options.cam.ctrl.temperature);
+        set_spb_value(&ctrl.spb_temp, options.cam.ctrl.temperature);
         ctrl.chb_fan.set_active(options.cam.ctrl.enable_fan);
         ctrl.chb_high_fw.set_active(options.cam.ctrl.high_fullwell);
         ctrl.chb_low_noise.set_active(options.cam.ctrl.low_noise);
