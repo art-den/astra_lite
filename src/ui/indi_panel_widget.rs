@@ -681,7 +681,7 @@ impl IndiPanelWidget {
             } else {
                 None
             };
-            if property.permission != indi::PropPermission::RO {
+            let spin = if property.permission != indi::PropPermission::RO {
                 let spin = gtk::SpinButton::builder()
                     .visible(true)
                     .build();
@@ -726,9 +726,13 @@ impl IndiPanelWidget {
                     spin.clone(),
                 ));
                 widgets.push(spin.clone().into());
-            }
+                Some(spin)
+            } else {
+                None
+            };
             let data = UiIndiPropElemData::Num(UiIndiPropNumElem {
-                cur_value
+                cur_value,
+                spin,
             });
             result.push(UiIndiPropElem{
                 name: elem.name.clone(),
@@ -968,13 +972,26 @@ impl IndiPanelWidget {
         ui_prop:    &UiIndiProp,
         indi_prop:  &indi::Property
     ) {
+        // Freeze all spins of the vector while the user edits any of its elements,
+        // so a pending multi-field edit (Tab between spins before Set) survives server updates.
+        // Accepted limitation: pending edits lose protection once focus leaves the vector
+        let any_focused = ui_prop.elements.iter().any(|ui_elem| {
+            let UiIndiPropElemData::Num(num_data) = &ui_elem.data else { return false; };
+            num_data.spin.as_ref().is_some_and(|spin| spin.has_focus())
+        });
         for (ui_elem, elem_info) in izip!(&ui_prop.elements, &indi_prop.elements) {
             let UiIndiPropElemData::Num(num_data) = &ui_elem.data else { continue; };
-            let indi::PropValue::Num(value) = &elem_info.value else { continue; };
-            let Some(cur_value) = &num_data.cur_value else { continue; };
             let indi::PropValue::Num(num_value) = &elem_info.value else { continue; };
-            let num_format = indi::NumFormat::new_from_indi_format(&value.format);
-            cur_value.set_text(&num_format.value_to_string(num_value.value));
+            if let Some(cur_value) = &num_data.cur_value {
+                let num_format = indi::NumFormat::new_from_indi_format(&num_value.format);
+                cur_value.set_text(&num_format.value_to_string(num_value.value));
+            }
+            if let Some(spin) = &num_data.spin
+                && !any_focused
+                && spin.value() != num_value.value
+            {
+                spin.set_value(num_value.value);
+            }
         }
     }
 
@@ -1116,6 +1133,7 @@ struct UiIndiPropTextElem {
 
 struct UiIndiPropNumElem {
     cur_value: Option<gtk::Entry>,
+    spin:      Option<gtk::SpinButton>,
 }
 
 enum UiIndiPropSwitchElem {
