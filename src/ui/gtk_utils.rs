@@ -241,6 +241,8 @@ pub fn combobox_items_count<T: IsA<gtk::ComboBox>>(cb: &T) -> usize {
     get_model_row_count(&model)
 }
 
+/// Save-file chooser. Returns `None` on cancel or when the selected file has no local
+/// path (e.g. a remote GVfs URI entered via Ctrl+L).
 pub fn select_file_name_to_save(
     parent:        &impl IsA<gtk::Window>,
     title:         &str,

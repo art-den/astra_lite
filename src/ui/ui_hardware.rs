@@ -993,45 +993,32 @@ impl HardwareUi {
     }
 
     fn handler_action_help_save_indi(&self) {
-        let ff = gtk::FileFilter::new();
-            ff.set_name(Some("Text files"));
-            ff.add_pattern("*.txt");
-        let fc = gtk::FileChooserDialog::builder()
-            .action(gtk::FileChooserAction::Save)
-            .title("Enter file name to save properties")
-            .filter(&ff)
-            .modal(true)
-            .transient_for(&self.window)
-            .build();
-        add_ok_and_cancel_buttons(
-            fc.upcast_ref::<gtk::Dialog>(),
-            "_Cancel", gtk::ResponseType::Cancel,
-            "_Save",   gtk::ResponseType::Accept
-        );
-        let resp = fc.run();
-        fc.close();
-        if resp == gtk::ResponseType::Accept {
-            exec_and_show_error(Some(&self.window), || {
-                let indi = self.engine.hal.indi_impl().indi();
-                let (_, all_props) = indi.get_properties_list(None);
-                let file_name = fc.file().expect("File name").path().unwrap().with_extension("txt");
-                let mut file = BufWriter::new(File::create(file_name)?);
-                for prop in all_props {
-                    for elem in prop.elements {
-                        write!(
-                            &mut file, "{:20}.{:27}.{:27} = ",
-                            prop.device, prop.name, elem.name,
-                        )?;
-                        if let indi::PropValue::Blob(blob) = elem.value {
-                            writeln!(&mut file, "[BLOB len={}]", blob.data.len())?;
-                        } else {
-                            writeln!(&mut file, "{:?}", elem.value)?;
-                        }
+        let Some(file_name) = select_file_name_to_save(
+            &self.window,
+            "Enter file name to save properties",
+            "Text files", "*.txt",
+            "txt",
+            "indi_properties.txt",
+        ) else { return; };
+        exec_and_show_error(Some(&self.window), || {
+            let indi = self.engine.hal.indi_impl().indi();
+            let (_, all_props) = indi.get_properties_list(None);
+            let mut file = BufWriter::new(File::create(file_name)?);
+            for prop in all_props {
+                for elem in prop.elements {
+                    write!(
+                        &mut file, "{:20}.{:27}.{:27} = ",
+                        prop.device, prop.name, elem.name,
+                    )?;
+                    if let indi::PropValue::Blob(blob) = elem.value {
+                        writeln!(&mut file, "[BLOB len={}]", blob.data.len())?;
+                    } else {
+                        writeln!(&mut file, "{:?}", elem.value)?;
                     }
                 }
-                Ok(())
-            });
-        }
+            }
+            Ok(())
+        });
     }
 
     fn update_window_title(&self, state: &HardwarePanelState, dev_names: &[Option<String>; 5]) {
