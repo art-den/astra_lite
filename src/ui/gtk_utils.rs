@@ -144,6 +144,7 @@ pub fn enable_actions(
     }
 }
 
+/// Shows a message dialog without blocking the caller; `window` only sets its transient parent when Some.
 pub fn show_message(
     window:   Option<&impl IsA<gtk::Window>>,
     title:    &str,
@@ -158,15 +159,10 @@ pub fn show_message(
         .buttons(gtk::ButtonsType::Close)
         .build();
     dialog.set_transient_for(window);
-    if window.is_some() {
-        dialog.connect_response(move |dlg, _| {
-            dlg.close();
-        });
-        dialog.show();
-    } else {
-        dialog.run();
-        dialog.close();
-    }
+    dialog.connect_response(move |dlg, _| {
+        dlg.close();
+    });
+    dialog.show();
 }
 
 pub fn show_error_message(
@@ -177,6 +173,7 @@ pub fn show_error_message(
     show_message(window, title, message, gtk::MessageType::Error);
 }
 
+/// Runs `fun`; on error logs it and shows a non-blocking error dialog (see `show_message`). Returns true iff `fun` succeeded.
 pub fn exec_and_show_error(
     window: Option<&impl IsA<gtk::Window>>,
     fun:    impl FnOnce() -> eyre::Result<()>
