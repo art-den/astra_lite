@@ -282,7 +282,7 @@ impl DarksLibraryUI {
             chb.set_active(item.used);
             let text = item.values
                 .iter()
-                .map(|v| format!("{:.1}", v))
+                .map(|v| v.to_string())
                 .join(" ");
             entry.set_text(&text);
         };
