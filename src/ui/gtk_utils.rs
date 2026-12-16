@@ -200,14 +200,17 @@ pub fn show_message_if_result_is_error<T>(
     }
 }
 
-pub fn open_logs_folder(logs_dir: &Path) -> eyre::Result<()> {
+pub fn open_folder_in_file_manager(
+    folder: &Path,
+    parent: Option<&impl IsA<gtk::Window>>,
+) -> eyre::Result<()> {
     if cfg!(target_os = "windows") {
         Command::new("explorer")
-            .args([logs_dir])
+            .args([folder])
             .spawn()?;
     } else {
-        let uri = glib::filename_to_uri(logs_dir, None)?;
-        gtk::show_uri_on_window(gtk::Window::NONE, &uri, 0)?;
+        let uri = glib::filename_to_uri(folder, None)?;
+        gtk::show_uri_on_window(parent, &uri, 0)?;
     }
     Ok(())
 }

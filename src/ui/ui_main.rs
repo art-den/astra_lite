@@ -746,7 +746,7 @@ impl MainUi {
 
     fn handler_action_open_logs_folder(&self) {
         exec_and_show_error(Some(&self.widgets.window), || {
-            open_logs_folder(&self.logs_dir)
+            open_folder_in_file_manager(&self.logs_dir, Some(&self.widgets.window))
         });
     }
 

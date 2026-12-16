@@ -1,5 +1,5 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
-use gtk::{gdk::ffi::GDK_CURRENT_TIME, glib::{self, clone}, prelude::*};
+use gtk::{glib::{self, clone}, prelude::*};
 use itertools::Itertools;
 use macros::FromBuilder;
 use serde::{Deserialize, Serialize};
@@ -814,15 +814,13 @@ impl DarksLibraryUI {
     }
 
     fn handler_action_open_dark_lib_folder(&self) {
-        let options = self.engine.options.read().unwrap();
-        let lib_path = &options.calibr.dark_library_path.to_str().unwrap_or_default();
-        let uri = "file:///".to_string() + lib_path;
-        drop(options);
-        _ = gtk::show_uri_on_window(
-            Option::<&gtk::Window>::None,
-            uri.as_str(),
-            GDK_CURRENT_TIME as u32
-        );
+        exec_and_show_error(Some(&self.window), || {
+            let lib_path = {
+                let options = self.engine.options.read().unwrap();
+                options.calibr.dark_library_path.clone()
+            };
+            open_folder_in_file_manager(&lib_path, Some(&self.window))
+        });
     }
 
     fn handler_action_create_defect_pixels_files(&self) {

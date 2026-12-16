@@ -2,7 +2,7 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 use gtk::{prelude::*, glib, glib::clone};
-use astra_lite::{ui, ui::gtk_utils::{exec_and_show_error, open_logs_folder}};
+use astra_lite::{ui, ui::gtk_utils::{exec_and_show_error, open_folder_in_file_manager}};
 use astra_lite::{
     core::engine::Engine, options::*, utils::{io_utils::*, log_utils::*}
 };
@@ -88,7 +88,7 @@ fn show_panic_dialog(file_path: &str) {
             gtk::ResponseType::Ok | gtk::ResponseType::Cancel | gtk::ResponseType::Close => break,
             gtk::ResponseType::Other(id) if id == OPEN_LOGS_RESPONSE => {
                 if let Some(dir) = &logs_dir
-                    && let Err(e) = open_logs_folder(dir) {
+                    && let Err(e) = open_folder_in_file_manager(dir, Some(&dialog)) {
                     eprintln!("Can't open logs folder: {}", e);
                 }
             }
