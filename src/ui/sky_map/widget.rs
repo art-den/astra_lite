@@ -342,9 +342,9 @@ impl SkymapWidget {
         let mut mag_factor = vp.mag_factor;
         match event.direction() {
             gdk::ScrollDirection::Up =>
-                mag_factor *= MAX_FACTOR_STEP,
+                mag_factor *= MAG_FACTOR_STEP,
             gdk::ScrollDirection::Down =>
-                mag_factor /= MAX_FACTOR_STEP,
+                mag_factor /= MAG_FACTOR_STEP,
             _ => {},
         }
 
