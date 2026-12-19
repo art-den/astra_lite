@@ -185,12 +185,82 @@ pub struct SkyZoneKey {
     dec_key: u16,
 }
 
+const CAP_MARGIN_RAD: f64 = 0.1 * PI / 180.0;
+
+#[derive(Clone, Debug)]
+pub struct SphericalCap {
+    /// Unit vector of the cap centre
+    pub center: Point3D,
+    /// Angular radius in radians
+    pub radius: f64,
+}
+
+impl SphericalCap {
+    /// Cap covering all `points`, inflated by `margin` radians. Any centre
+    /// works: the radius is the largest angular distance to a point
+    pub fn from_points(points: &[EqCoord], margin: f64) -> Option<Self> {
+        let mut sum = Point3D { x: 0.0, y: 0.0, z: 0.0 };
+        for eq in points {
+            let pt = eq.to_sphere_pt();
+            sum.x += pt.x;
+            sum.y += pt.y;
+            sum.z += pt.z;
+        }
+        let center = sum.normalized()?;
+        let mut radius = 0.0_f64;
+        for eq in points {
+            let pt = eq.to_sphere_pt();
+            let cos_angle = f64::clamp(center.x * pt.x + center.y * pt.y + center.z * pt.z, -1.0, 1.0);
+            radius = f64::max(radius, f64::acos(cos_angle));
+        }
+        Some(Self { center, radius: radius + margin })
+    }
+}
+
 impl SkyZoneKey {
     pub const RA_COUNT: usize = 40;
     pub const DEC_COUNT: usize = 40;
 
     pub fn from_indices(ra_key: u16, dec_key: u16) -> Self {
         Self { ra_key, dec_key }
+    }
+
+    pub fn index(&self) -> usize {
+        self.ra_key as usize * Self::DEC_COUNT + self.dec_key as usize
+    }
+
+    pub fn from_index(index: usize) -> Self {
+        Self {
+            ra_key: (index / Self::DEC_COUNT) as u16,
+            dec_key: (index % Self::DEC_COUNT) as u16,
+        }
+    }
+
+    pub fn dec_key_for(dec: f64) -> usize {
+        usize::min(((dec + 0.5 * PI) / PI * Self::DEC_COUNT as f64) as usize, Self::DEC_COUNT - 1)
+    }
+
+    /// RA bins intersecting the circular interval `[lo, hi]` (hi >= lo,
+    /// width <= 2PI), as `(first bin, bin count)` with wrap-around. The count
+    /// is derived from the offset of `lo` within its bin plus the interval
+    /// width, so an interval straddling a bin edge is not under-counted and
+    /// a near-full-circle interval yields all bins
+    pub fn ra_keys_range(lo: f64, hi: f64) -> (usize, usize) {
+        let step = 2.0 * PI / Self::RA_COUNT as f64;
+        let mut lo_norm = lo % (2.0 * PI);
+        if lo_norm < 0.0 { lo_norm += 2.0 * PI; }
+        let start = usize::min((lo_norm / step) as usize, Self::RA_COUNT - 1);
+        let offset = lo_norm - start as f64 * step;
+        let count = usize::min(((offset + (hi - lo)) / step) as usize + 1, Self::RA_COUNT);
+        (start, count)
+    }
+
+    /// Spherical cap covering the zone rect (its corners; the angular
+    /// distance from the centre to a point on an edge or inside the rect is
+    /// maximal at a corner), inflated by 0.1 deg as a safety margin. The
+    /// corner sum never vanishes for a 9 x 4.5 deg zone
+    pub fn cap(&self) -> SphericalCap {
+        SphericalCap::from_points(&self.to_coords(), CAP_MARGIN_RAD).unwrap()
     }
 
     pub fn from_coord(mut ra: f64, mut dec: f64) -> Self {
@@ -231,6 +301,59 @@ impl SkyZoneKey {
             EqCoord {ra: ra1, dec: dec2},
         ]
     }
+}
+
+#[test]
+fn test_zone_cap_covers_zone() {
+    for idx in 0..SkyZoneKey::RA_COUNT * SkyZoneKey::DEC_COUNT {
+        let key = SkyZoneKey::from_index(idx);
+        let cap = key.cap();
+        let c = key.to_coords();
+        let mid = |a: &EqCoord, b: &EqCoord| EqCoord { ra: 0.5 * (a.ra + b.ra), dec: 0.5 * (a.dec + b.dec) };
+        // Corners, plus edge midpoints: the cap is built from corners only,
+        // so this also proves the midpoints are covered
+        let points = [
+            c[0], c[1], c[2], c[3],
+            mid(&c[0], &c[1]), mid(&c[1], &c[2]), mid(&c[2], &c[3]), mid(&c[3], &c[0]),
+        ];
+        for point in points {
+            let pt = point.to_sphere_pt();
+            let cos_angle = f64::clamp(cap.center.x * pt.x + cap.center.y * pt.y + cap.center.z * pt.z, -1.0, 1.0);
+            assert!(f64::acos(cos_angle) <= cap.radius, "zone {idx} point outside its cap");
+        }
+        // Dense interior sample: corners alone suffice only if every point
+        // of the rect, not just the boundary, is inside the cap
+        for fi in 0..=4 {
+            for fj in 0..=4 {
+                let point = EqCoord {
+                    ra: c[0].ra + (c[1].ra - c[0].ra) * fi as f64 / 4.0,
+                    dec: c[0].dec + (c[2].dec - c[0].dec) * fj as f64 / 4.0,
+                };
+                let pt = point.to_sphere_pt();
+                let cos_angle = f64::clamp(cap.center.x * pt.x + cap.center.y * pt.y + cap.center.z * pt.z, -1.0, 1.0);
+                assert!(f64::acos(cos_angle) <= cap.radius, "zone {idx} interior point outside its cap");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_ra_keys_range_straddling_bin_edge() {
+    // Centre 6 deg, half-width 4 deg: interval [2, 10] deg crosses the 9 deg bin edge
+    assert_eq!(SkyZoneKey::ra_keys_range(degree_to_radian(2.0), degree_to_radian(10.0)), (0, 2));
+    // Wrapping past 360 deg: [355, 365] deg touches bins 39 (351-360) and 0 (0-9)
+    assert_eq!(SkyZoneKey::ra_keys_range(degree_to_radian(355.0), degree_to_radian(365.0)), (39, 2));
+    // Single bin
+    assert_eq!(SkyZoneKey::ra_keys_range(degree_to_radian(10.0), degree_to_radian(12.0)), (1, 1));
+    // Near-full-circle interval starting and ending in the same bin: all bins
+    assert_eq!(SkyZoneKey::ra_keys_range(degree_to_radian(1.0), degree_to_radian(360.5)), (0, SkyZoneKey::RA_COUNT));
+    // Degenerate and negative intervals
+    assert_eq!(SkyZoneKey::ra_keys_range(degree_to_radian(10.0), degree_to_radian(10.0)), (1, 1));
+    assert_eq!(SkyZoneKey::ra_keys_range(degree_to_radian(-1.0), degree_to_radian(1.0)), (39, 2));
+    assert_eq!(SkyZoneKey::ra_keys_range(0.0, 2.0 * PI), (0, SkyZoneKey::RA_COUNT));
+    // dec_key_for at the poles
+    assert_eq!(SkyZoneKey::dec_key_for(-0.5 * PI), 0);
+    assert_eq!(SkyZoneKey::dec_key_for(0.5 * PI), SkyZoneKey::DEC_COUNT - 1);
 }
 
 pub struct Stars {

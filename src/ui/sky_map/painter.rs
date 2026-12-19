@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashSet, f64::consts::PI, rc::Rc};
+use std::{cell::RefCell, f64::consts::PI, rc::Rc};
 use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use gtk::{cairo, gdk_pixbuf, pango};
 use itertools::{izip, Itertools};
@@ -154,10 +154,16 @@ pub struct PaintRequest<'a> {
     pub layout:      &'a pango::Layout,
 }
 
+const ZONE_COUNT: usize = SkyZoneKey::RA_COUNT * SkyZoneKey::DEC_COUNT;
+/// Viewpoint-space `z >= -0.5` is an angle of at most 120 deg from the view centre
+const Z_LIMIT_ANGLE: f64 = 2.0 * PI / 3.0;
+
 pub struct SkyMapPainter {
     item_painter:         ItemPainter,
     dso_outline_scratch:  DsoEllipse,
-    visible_zones:        HashSet<SkyZoneKey>, // for stars
+    visible_zones:        [bool; ZONE_COUNT],
+    zone_caps:            Vec<SphericalCap>,
+    max_zone_radius:      f64,
     persp_painter:        RefCell<PerspectivePainter>,
     constellation_bounds: ConstellationBoundsPainter,
     horizon_glow:         HorizonGlowPainter,
@@ -165,10 +171,14 @@ pub struct SkyMapPainter {
 
 impl SkyMapPainter {
     pub fn new() -> Self {
+        let zone_caps: Vec<SphericalCap> = (0..ZONE_COUNT).map(|i| SkyZoneKey::from_index(i).cap()).collect();
+        let max_zone_radius = zone_caps.iter().map(|cap| cap.radius).fold(0.0_f64, f64::max);
         Self {
             item_painter:         ItemPainter::new(),
             dso_outline_scratch:  DsoEllipse::new(),
-            visible_zones:        HashSet::new(),
+            visible_zones:        [false; ZONE_COUNT],
+            zone_caps,
+            max_zone_radius,
             persp_painter:        RefCell::new(PerspectivePainter::new()),
             constellation_bounds: ConstellationBoundsPainter::new(),
             horizon_glow:         HorizonGlowPainter::new(),
@@ -193,6 +203,14 @@ impl SkyMapPainter {
         let j2000 = j2000_time();
         let epoch_cvt = EpochCvt::new(&j2000, request.utc_time);
 
+        // Angle of the farthest tolerance-rect corner from the view centre:
+        // a point inside the tolerance rect is necessarily within this angle.
+        // The farthest corner maximises |dx| and |dy| independently
+        let tol = request.screen.tolerance();
+        let dx_max = f64::max(f64::abs(tol.left - request.screen.center_x), f64::abs(tol.right - request.screen.center_x));
+        let dy_max = f64::max(f64::abs(tol.top - request.screen.center_y), f64::abs(tol.bottom - request.screen.center_y));
+        let theta_max = 2.0 * f64::atan(f64::hypot(dx_max, dy_max) / (request.view_point.mag_factor * request.screen.main_size));
+
         let ctx = PaintCtx {
             cairo: request.cairo,
             layout: request.layout,
@@ -203,6 +221,7 @@ impl SkyMapPainter {
             epoch_cvt: &epoch_cvt,
             eq_sphere_cvt: &eq_sphere_cvt,
             sphere_scr_cvt: &sphere_scr_cvt,
+            theta_max,
         };
 
         // Optionally plate solved image
@@ -240,7 +259,7 @@ impl SkyMapPainter {
 
             let star_painter_params = self.star_paint_params(&ctx);
             if request.config.items_filter.contains(ItemsToShow::STARS) {
-                self.fill_visible_zones(&ctx, request.utc_time);
+                self.compute_visible_zones(&ctx, request.utc_time);
 
                 self.paint_stars(
                     sky_map,
@@ -301,30 +320,59 @@ impl SkyMapPainter {
         Ok(())
     }
 
-    fn fill_visible_zones(&mut self, ctx: &PaintCtx, utc_time: &NaiveDateTime) {
-        self.visible_zones.clear();
+    fn compute_visible_zones(&mut self, ctx: &PaintCtx, utc_time: &NaiveDateTime) {
+        self.visible_zones = [false; ZONE_COUNT];
 
-        let center_crd = ctx.view_point.crd.to_sphere_pt();
-        let center_eq_crd = ctx.eq_sphere_cvt.sphere_to_eq(&center_crd);
-        // Zone keys are J2000, while `sphere_to_eq()` yields apparent-of-date coordinates
-        let center_eq_crd = EpochCvt::new(utc_time, &j2000_time()).convert_eq(&center_eq_crd);
-        let center_zone_key = SkyZoneKey::from_coord(center_eq_crd.ra, center_eq_crd.dec);
-        self.visible_zones.insert(center_zone_key);
-        for ra_key in 0..SkyZoneKey::RA_COUNT {
-            for dec_key in 0..SkyZoneKey::DEC_COUNT {
+        let center_eq = ctx.eq_sphere_cvt.sphere_to_eq(&ctx.view_point.crd.to_sphere_pt());
+        // Zone caps are J2000, while `sphere_to_eq()` yields apparent-of-date coordinates
+        let center_j2000 = EpochCvt::new(utc_time, &j2000_time()).convert_eq(&center_eq);
+        // A zone whose centre lies outside the window but whose cap reaches the
+        // screen must still be tested, hence the max-zone-radius expansion
+        let theta = f64::min(ctx.theta_max + self.max_zone_radius, PI);
+        let (dec_min, dec_max, ra_half) = ra_dec_window(&center_j2000, theta);
+        let dec_lo = SkyZoneKey::dec_key_for(dec_min);
+        let dec_hi = SkyZoneKey::dec_key_for(dec_max);
+        let (ra_start, ra_count) = match ra_half {
+            None => (0, SkyZoneKey::RA_COUNT),
+            Some(half) => SkyZoneKey::ra_keys_range(center_j2000.ra - half, center_j2000.ra + half),
+        };
+        // RA outer: caps/visible_zones are indexed `ra * DEC_COUNT + dec`,
+        // so the dec loop walks them sequentially
+        for offset in 0..ra_count {
+            let ra_key = (ra_start + offset) % SkyZoneKey::RA_COUNT;
+            for dec_key in dec_lo..=dec_hi {
                 let key = SkyZoneKey::from_indices(ra_key as u16, dec_key as u16);
-                if key == center_zone_key {
-                    continue;
-                }
-                let probe = ZoneCullingProbe {
-                    coords: key.to_coords(),
-                };
-                let is_visible = self.item_painter.paint_if_visible(&probe, ctx, false).unwrap_or_default();
-                if is_visible {
-                    self.visible_zones.insert(key);
+                if Self::cap_visible(&self.zone_caps[key.index()], ctx) {
+                    self.visible_zones[key.index()] = true;
                 }
             }
         }
+    }
+
+    /// Conservative visibility test for a J2000 bounding cap: horizon test
+    /// plus the screen-circle test (which includes the viewpoint `z` limit).
+    /// A cap passing both may still be invisible, but a failing cap is never visible
+    fn cap_visible(cap: &SphericalCap, ctx: &PaintCtx) -> bool {
+        let mut p_obs = ctx.epoch_cvt.convert_pt(&cap.center);
+        ctx.eq_sphere_cvt.apply(&mut p_obs);
+        if !Self::cap_reaches_horizon(p_obs.x, cap.radius) {
+            return false;
+        }
+        let p_vp = ctx.sphere_scr_cvt.apply_viewpoint(&p_obs);
+        cap_circle_visible(&p_vp, cap.radius, ctx.view_point.mag_factor * ctx.screen.main_size, ctx.screen)
+    }
+
+    /// Whether a cap of `radius` around a point with observer-space x
+    /// coordinate `cx` contains a point with `x >= 0`. For radius >= 90 deg
+    /// this is always true. For smaller radii the formula gives the true
+    /// maximum when the cap does not contain the `+x` direction (`alpha > r`)
+    /// and `cos(r - alpha) < 1` when it does, but the `>= 0` decision is
+    /// exact in both cases
+    fn cap_reaches_horizon(cx: f64, radius: f64) -> bool {
+        if radius >= 0.5 * PI {
+            return true;
+        }
+        f64::cos(radius) * cx + f64::sin(radius) * f64::sqrt(f64::max(0.0, 1.0 - cx * cx)) >= 0.0
     }
 
     fn pxls_per_rad_at_view_center(
@@ -557,7 +605,7 @@ impl SkyMapPainter {
         let mut _stars_count = 0_usize;
         let mut _stars_painted_count = 0_usize;
         for (zone_key, zone) in stars.zones() {
-            if !self.visible_zones.contains(zone_key) {
+            if !self.visible_zones[zone_key.index()] {
                 continue;
             }
 
@@ -607,12 +655,26 @@ impl SkyMapPainter {
         ctx.layout.set_text("#");
         let text_offset = 0.5 * ctx.layout.pixel_size().1 as f64;
 
+        // Grid coordinates are of-date (EqGridItem needs no epoch conversion),
+        // so generate only the lines intersecting the window of `theta_max`
+        // around the view centre in of-date coordinates
+        let center_now = ctx.eq_sphere_cvt.sphere_to_eq(&ctx.view_point.crd.to_sphere_pt());
+        let (dec_min, dec_max, ra_half) = ra_dec_window(&center_now, ctx.theta_max);
+        let ra_in_window = |ra: f64| ra_in_window(ra, center_now.ra, ra_half);
+        let ra_interval_in_window = |ra1: f64, ra2: f64| ra_interval_in_window(ra1, ra2, center_now.ra, ra_half);
+
         const DEC_STEP: i32 = 10; // degree
         for i in -90/DEC_STEP..90/DEC_STEP {
             let dec1 = degree_to_radian((DEC_STEP * i) as f64);
             let dec2 = degree_to_radian((DEC_STEP * (i + 1)) as f64);
+            if dec2 < dec_min || dec1 > dec_max {
+                continue;
+            }
             for j in 0..24 {
                 let ra = hour_to_radian(j as f64);
+                if !ra_in_window(ra) {
+                    continue;
+                }
                 let item = EqGridItem {
                     kind: EqGridItemKind::Ra,
                     ra1: ra,
@@ -627,8 +689,14 @@ impl SkyMapPainter {
         for j in 0..24 {
             let ra1 = hour_to_radian(j as f64);
             let ra2 = hour_to_radian((j + 1) as f64);
+            if !ra_interval_in_window(ra1, ra2) {
+                continue;
+            }
             for i in -90/DEC_STEP..90/DEC_STEP {
                 let dec = degree_to_radian((DEC_STEP * i) as f64);
+                if dec < dec_min || dec > dec_max {
+                    continue;
+                }
                 let item = EqGridItem {
                     kind: EqGridItemKind::Dec,
                     dec1: dec,
@@ -794,6 +862,7 @@ struct PaintCtx<'a> {
     epoch_cvt:      &'a EpochCvt,
     eq_sphere_cvt:  &'a EqToSphereCvt,
     sphere_scr_cvt: &'a SphereToScreenCvt,
+    theta_max:      f64,
 }
 
 trait MapItem {
@@ -1844,23 +1913,6 @@ impl MapItem for CompassLabel<'_> {
     }
 }
 
-struct ZoneCullingProbe {
-    coords: [EqCoord; 4],
-}
-
-impl MapItem for ZoneCullingProbe {
-    fn needs_now_epoch_conversion(&self) -> bool {
-        true
-    }
-
-    fn point_count(&self) -> usize {
-        self.coords.len()
-    }
-
-    fn point_crd(&self, index: usize) -> ItemCrd {
-        ItemCrd::Eq(self.coords[index])
-    }
-}
 
 struct PointCullingProbe {
     coord: EqCoord,
@@ -2109,4 +2161,205 @@ impl<'a> MapItem for ConstellationNamePainter<'a> {
 
         Ok(())
     }
+}
+
+/// Screen-circle test for a cap whose viewpoint-space centre is `p_vp`
+/// (unit vector). The stereographic image of a cap is a circle, but not
+/// centred on the projected cap centre: the radial extremes project at
+/// signed distances `S*tan((theta_c +/- r)/2)` (negative when the cap
+/// contains the view centre), the circle centre and radius are their
+/// mean and half-difference
+fn cap_circle_visible(p_vp: &Point3D, radius: f64, scale: f64, screen: &Screen) -> bool {
+    let theta_c = f64::acos(f64::clamp(p_vp.z, -1.0, 1.0));
+    if theta_c > radius + Z_LIMIT_ANGLE {
+        return false;
+    }
+    if theta_c + radius >= PI {
+        return true;
+    }
+    let d1 = scale * f64::tan(0.5 * (theta_c - radius));
+    let d2 = scale * f64::tan(0.5 * (theta_c + radius));
+    let len = f64::hypot(p_vp.y, p_vp.x);
+    if len < 1e-12 {
+        return true; // cap centre at the view centre: tolerance rect contains it
+    }
+    let circle_x = screen.center_x + (p_vp.y / len) * 0.5 * (d1 + d2);
+    let circle_y = screen.center_y - (p_vp.x / len) * 0.5 * (d1 + d2);
+    let circle_radius = 0.5 * f64::abs(d2 - d1);
+    let tol = screen.tolerance();
+    let dx = f64::max(f64::max(tol.left - circle_x, 0.0), circle_x - tol.right);
+    let dy = f64::max(f64::max(tol.top - circle_y, 0.0), circle_y - tol.bottom);
+    dx * dx + dy * dy <= circle_radius * circle_radius
+}
+
+/// RA x Dec window (of-date or J2000, caller chooses) containing every point
+/// within `theta` of `center`. Returns dec bounds and an RA half-width, or
+/// `None` for all RA when the window contains a pole
+fn ra_dec_window(center: &EqCoord, theta: f64) -> (f64, f64, Option<f64>) {
+    let dec_min = f64::max(center.dec - theta, -0.5 * PI);
+    let dec_max = f64::min(center.dec + theta, 0.5 * PI);
+    if theta >= PI || dec_min <= -0.5 * PI || dec_max >= 0.5 * PI {
+        return (dec_min, dec_max, None);
+    }
+    // sin(d/2)^2 >= cos(dec1)*cos(dec2)*sin(ra/2)^2, so the RA bound using
+    // the dec closest to a pole (smallest cos) is a superset
+    let dec_star = f64::max(f64::abs(dec_min), f64::abs(dec_max));
+    let ratio = f64::sin(0.5 * theta) / f64::cos(dec_star);
+    if ratio >= 1.0 {
+        (dec_min, dec_max, None)
+    } else {
+        (dec_min, dec_max, Some(2.0 * f64::asin(ratio)))
+    }
+}
+
+fn ra_in_window(ra: f64, center_ra: f64, ra_half: Option<f64>) -> bool {
+    let Some(half) = ra_half else { return true; };
+    f64::abs(wrap_pi_diff(ra, center_ra)) <= half
+}
+
+/// Whether the circular interval `[ra1, ra2]` intersects the window: an
+/// endpoint inside, or the centre inside the interval (the straddle case)
+fn ra_interval_in_window(ra1: f64, ra2: f64, center_ra: f64, ra_half: Option<f64>) -> bool {
+    if ra_half.is_none() || ra_in_window(ra1, center_ra, ra_half) || ra_in_window(ra2, center_ra, ra_half) {
+        return true;
+    }
+    let mut d = (center_ra - ra1) % (2.0 * PI);
+    if d < 0.0 { d += 2.0 * PI; }
+    d <= ra2 - ra1
+}
+
+/// `a - b` wrapped to `[-PI, PI]`
+fn wrap_pi_diff(a: f64, b: f64) -> f64 {
+    let mut diff = (a - b) % (2.0 * PI);
+    if diff > PI { diff -= 2.0 * PI; }
+    if diff < -PI { diff += 2.0 * PI; }
+    diff
+}
+
+#[test]
+fn test_cap_helpers_are_conservative() {
+    let screen = test_screen();
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || next_random(&mut state);
+    // Exercise the pure helpers directly: `center` plays the role of the
+    // viewpoint-space cap centre for the screen test
+    let mut horizon_checked = 0;
+    let mut screen_checked = 0;
+    for _ in 0..300 {
+        let center = Point3D { x: next() * 2.0 - 1.0, y: next() * 2.0 - 1.0, z: next() * 2.0 - 1.0 };
+        let Some(center) = center.normalized() else { continue; };
+        let radius = 0.05 + next() * 0.3; // ~3..20 deg, zone-cap-like
+        let mut samples: Vec<Point3D> = Vec::new();
+        for _ in 0..400 {
+            let pt = Point3D { x: next() * 2.0 - 1.0, y: next() * 2.0 - 1.0, z: next() * 2.0 - 1.0 };
+            let Some(pt) = pt.normalized() else { continue; };
+            let cos_angle = f64::clamp(center.x * pt.x + center.y * pt.y + center.z * pt.z, -1.0, 1.0);
+            if f64::acos(cos_angle) <= radius {
+                samples.push(pt);
+            }
+        }
+        if samples.is_empty() { continue; }
+        // Horizon helper: a `false` answer means every cap point has x < 0
+        if !SkyMapPainter::cap_reaches_horizon(center.x, radius) {
+            horizon_checked += 1;
+            assert!(samples.iter().all(|p| p.x < 0.0), "horizon false-cull");
+        }
+        // Z-limit regime: every cap point is > 120 deg from the view centre
+        let theta_c = f64::acos(f64::clamp(center.z, -1.0, 1.0));
+        if theta_c > radius + Z_LIMIT_ANGLE {
+            assert!(samples.iter().all(|p| p.z < -0.5), "z-limit false-cull");
+        }
+        // Screen helper in the circle-test regime: a `false` answer means no
+        // sampled cap point projects inside the tolerance rect
+        if theta_c <= radius + Z_LIMIT_ANGLE && theta_c + radius < PI && !cap_circle_visible(&center, radius, 608.0, &screen) {
+            screen_checked += 1;
+            assert!(samples.iter().all(|p| {
+                let pt = screen.sphere_to_screen(p, 0.95);
+                !(screen.tolerance.left < pt.x && pt.x < screen.tolerance.right
+                    && screen.tolerance.top < pt.y && pt.y < screen.tolerance.bottom)
+            }), "screen false-cull");
+        }
+    }
+    assert!(horizon_checked > 10, "horizon cases: {horizon_checked}");
+    assert!(screen_checked > 10, "screen cases: {screen_checked}");
+}
+
+#[cfg(test)]
+/// Deterministic pseudo-random value in `[0, 1)` from an LCG state
+fn next_random(state: &mut u64) -> f64 {
+    *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    ((*state >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+#[test]
+fn test_ra_interval_in_window_straddle() {
+    let half = degree_to_radian(10.0);
+    // Endpoint inside the window
+    assert!(ra_interval_in_window(degree_to_radian(100.0), degree_to_radian(115.0), degree_to_radian(105.0), Some(half)));
+    // Centre inside the interval, neither endpoint inside
+    assert!(ra_interval_in_window(degree_to_radian(90.0), degree_to_radian(120.0), degree_to_radian(105.0), Some(half)));
+    // Centre inside the interval across the 360 deg seam (both endpoints
+    // outside the window, so only the centre-in-interval check passes it)
+    assert!(ra_interval_in_window(degree_to_radian(349.0), degree_to_radian(371.0), degree_to_radian(0.0), Some(half)));
+    // Interval fully outside
+    assert!(!ra_interval_in_window(degree_to_radian(120.0), degree_to_radian(135.0), degree_to_radian(105.0), Some(half)));
+    // No half-width: everything passes
+    assert!(ra_interval_in_window(degree_to_radian(120.0), degree_to_radian(135.0), degree_to_radian(105.0), None));
+}
+
+#[test]
+fn test_cap_helper_branches() {
+    // Horizon: radius >= 90 deg always reaches x >= 0. cx = 1.0 makes the
+    // plain formula give cos(100 deg) < 0, so this guards the early return
+    assert!(SkyMapPainter::cap_reaches_horizon(1.0, degree_to_radian(100.0)));
+    // Screen: cap centre at the view centre (len < 1e-12 branch)
+    assert!(cap_circle_visible(&Point3D { x: 0.0, y: 0.0, z: 1.0 }, 0.1, 608.0, &test_screen()));
+    // Screen: theta_c + radius >= PI branch. theta_c = 170 deg, radius = 55
+    // deg passes the z-limit check (170 <= 55 + 120) and has len != 0, so
+    // only the PI branch returns true
+    assert!(cap_circle_visible(
+        &Point3D { x: degree_to_radian(170.0).sin(), y: 0.0, z: degree_to_radian(170.0).cos() },
+        degree_to_radian(55.0), 608.0, &test_screen(),
+    ));
+    // Screen: z-limit branch (theta_c > radius + 120 deg)
+    assert!(!cap_circle_visible(&Point3D { x: 0.0, y: 0.0, z: f64::cos(degree_to_radian(150.0)) }, 0.1, 608.0, &test_screen()));
+}
+
+#[cfg(test)]
+fn test_screen() -> Screen {
+    Screen {
+        rect: Rect { left: 0.0, top: 0.0, right: 1280.0, bottom: 800.0 },
+        tolerance: Rect { left: -75.6, top: -75.6, right: 1355.6, bottom: 875.6 },
+        main_size: 640.0,
+        center_x: 640.0,
+        center_y: 400.0,
+        dpmm_x: 3.78,
+        font_size: 12.0,
+    }
+}
+
+#[test]
+fn test_ra_dec_window_contains_all_points_within_theta() {
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let mut next = move || next_random(&mut state);
+    let mut checked = 0;
+    for _ in 0..2000 {
+        let center = EqCoord { ra: next() * 2.0 * PI, dec: next() * PI - 0.5 * PI };
+        let theta = 0.05 + next() * 1.8;
+        let (dec_min, dec_max, ra_half) = ra_dec_window(&center, theta);
+        for _ in 0..20 {
+            let pt = EqCoord { ra: next() * 2.0 * PI, dec: next() * PI - 0.5 * PI };
+            let angle = EqCoord::angle_between(&center, &pt);
+            if angle > theta {
+                continue;
+            }
+            checked += 1;
+            assert!(pt.dec >= dec_min - 1e-12 && pt.dec <= dec_max + 1e-12, "dec out of window");
+            if let Some(half) = ra_half {
+                let diff = wrap_pi_diff(pt.ra, center.ra);
+                assert!(f64::abs(diff) <= half + 1e-12, "ra out of window: {diff} > {half}");
+            }
+        }
+    }
+    assert!(checked > 100);
 }
