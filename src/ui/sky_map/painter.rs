@@ -6,8 +6,14 @@ use serde::{Deserialize, Serialize};
 use crate::{sky_math::math::*, utils::math::{linear_interpolate, point_in_polygon}};
 use super::{consts::*, data::*, perspective_painter::PerspectivePainter, utils::*};
 
+// Multiplier of Screen::font_size() for equatorial grid labels
 const GRID_TEXT_FONT_SCALE: f64 = 0.8;
+
+// Multiplier of Screen::font_size() for compass labels in paint_ground
 const COMPASS_FONT_SCALE: f64 = 2.0;
+
+// Multiplier of Screen::font_size() for constellation names
+const CONSTELLATION_NAME_FONT_SCALE: f64 = 2.0;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -154,7 +160,9 @@ pub struct PaintRequest<'a> {
     pub layout:      &'a pango::Layout,
 }
 
+// Total number of sky zones: RA keys x Dec keys
 const ZONE_COUNT: usize = SkyZoneKey::RA_COUNT * SkyZoneKey::DEC_COUNT;
+
 /// Viewpoint-space `z >= -0.5` is an angle of at most 120 deg from the view centre
 const Z_LIMIT_ANGLE: f64 = 2.0 * PI / 3.0;
 
@@ -183,6 +191,14 @@ impl SkyMapPainter {
             constellation_bounds: ConstellationBoundsPainter::new(),
             horizon_glow:         HorizonGlowPainter::new(),
         }
+    }
+
+    // A layout without a font description gets an empty one instead of panicking;
+    // only the size is set here, family/style are preserved when present.
+    fn set_layout_font_size(layout: &pango::Layout, size: f64) {
+        let mut font = layout.font_description().unwrap_or_default();
+        font.set_size(size as _);
+        layout.set_font_description(Some(&font));
     }
 
     pub fn paint(&mut self, request: PaintRequest) -> eyre::Result<()> {
@@ -230,9 +246,7 @@ impl SkyMapPainter {
         // Equatorial grid
 
         if request.config.eq_grid.visible {
-            let mut font = ctx.layout.font_description().unwrap();
-            font.set_size((GRID_TEXT_FONT_SCALE * ctx.screen.font_size()) as _);
-            ctx.layout.set_font_description(Some(&font));
+            Self::set_layout_font_size(ctx.layout, GRID_TEXT_FONT_SCALE * ctx.screen.font_size());
 
             self.paint_eq_grid(&ctx, false)?;
             self.paint_eq_grid(&ctx, true)?;
@@ -311,9 +325,7 @@ impl SkyMapPainter {
 
         // Optionally camera frame
 
-        let mut font = ctx.layout.font_description().unwrap();
-        font.set_size(ctx.screen.font_size() as _);
-        ctx.layout.set_font_description(Some(&font));
+        Self::set_layout_font_size(ctx.layout, ctx.screen.font_size());
 
         self.paint_camera_frame(request.cam_frame, &ctx)?;
 
@@ -380,6 +392,7 @@ impl SkyMapPainter {
         screen:     &Screen,
         mag_factor: f64,
     ) -> f64 {
+        // Probe rotation step: 1 arcminute
         const ANGLE_DIFF: f64 = 2.0 * PI / (360.0 * 60.0);
         let mut pt = Point3D { x: 0.0, y: 0.0, z: 1.0 };
         let crd1 = screen.sphere_to_screen(&pt, mag_factor);
@@ -395,9 +408,7 @@ impl SkyMapPainter {
         pass:    PaintPass,
     ) -> eyre::Result<()> {
         if pass == PaintPass::Names {
-            let mut font = ctx.layout.font_description().unwrap();
-            font.set_size(ctx.screen.font_size() as _);
-            ctx.layout.set_font_description(Some(&font));
+            Self::set_layout_font_size(ctx.layout, ctx.screen.font_size());
         }
 
         for dso_object in sky_map.objects() {
@@ -544,9 +555,7 @@ impl SkyMapPainter {
         sky_map: &SkyMap,
         ctx:     &PaintCtx,
     ) -> eyre::Result<()> {
-        let mut font = ctx.layout.font_description().unwrap();
-        font.set_size((2.0 * ctx.screen.font_size()) as _);
-        ctx.layout.set_font_description(Some(&font));
+        Self::set_layout_font_size(ctx.layout, CONSTELLATION_NAME_FONT_SCALE * ctx.screen.font_size());
 
         let constellations = sky_map.constellations();
         for (id, parts) in constellations {
@@ -592,9 +601,7 @@ impl SkyMapPainter {
         mode:    PaintPass,
     ) -> eyre::Result<()> {
         if mode == PaintPass::Names {
-            let mut font = ctx.layout.font_description().unwrap();
-            font.set_size(ctx.screen.font_size() as _);
-            ctx.layout.set_font_description(Some(&font));
+            Self::set_layout_font_size(ctx.layout, ctx.screen.font_size());
         }
 
         ctx.cairo.set_antialias(ctx.config.antialias());
@@ -717,9 +724,7 @@ impl SkyMapPainter {
     }
 
     fn paint_ground(&mut self, ctx: &PaintCtx) -> eyre::Result<()> {
-        let mut font = ctx.layout.font_description().unwrap();
-        font.set_size((COMPASS_FONT_SCALE * ctx.screen.font_size()) as _);
-        ctx.layout.set_font_description(Some(&font));
+        Self::set_layout_font_size(ctx.layout, COMPASS_FONT_SCALE * ctx.screen.font_size());
 
         let ground = Ground { view_point: ctx.view_point };
         self.item_painter.paint_if_visible(&ground, ctx, false)?;
@@ -1060,6 +1065,7 @@ struct HorizonGlowPainter {
 impl HorizonGlowPainter {
     // Horizon glow azimuth resolution, degrees
     const AZ_STEP_DEG: f64 = 2.0;
+
     // Constant-alpha sub-bands replacing the per-band gradient
     const ALPHA_SUB_BANDS: usize = 32;
 
@@ -1375,8 +1381,11 @@ impl DsoEllipse {
     /// where the curvature is the highest: sagitta ~ 2 * PI^2 * A / N^2, with A
     /// the axis length in px. Very large objects hit the cap and get a bigger one
     fn segments_count(a: f64, b: f64, pxls_per_rad: f64) -> usize {
+        // Polygon segment count bounds
         const MAX_PTS_COUNT: usize = 66;
         const MIN_PTS_COUNT: usize = 8;
+
+        // Target maximum sagitta of the polygon approximation, px
         const SAGITTA_PX: f64 = 0.25;
 
         let maj_axis_pxls = f64::max(a, b) * pxls_per_rad;
@@ -1571,15 +1580,20 @@ impl StarPainter<'_> {
     }
 
     fn rgb_for_bv(bv: f32) -> RgbTuple {
+        // B-V at and above which a star is fully red
         const RED_BV: f32 = 2.5;
+
+        // B-V at and below which a star is fully blue
         const BLUE_BV: f32 = -0.3;
 
+        // Colour at each B-V stop below; interpolated linearly between stops
         const RED:    RgbTuple = (1.0, 0.4,  0.4);
         const ORANGE: RgbTuple = (1.0, 0.9,  0.6);
         const YELLOW: RgbTuple = (1.0, 1.0,  0.7);
         const WHITE:  RgbTuple = (0.9, 0.9,  0.9);
         const BLUE:   RgbTuple = (0.4, 0.66, 1.0);
 
+        // (B-V, colour) stops, in ascending B-V order
         const TABLE: &[(f32, RgbTuple)] = &[
             (BLUE_BV, BLUE),
             (0.0,    WHITE),
@@ -1726,6 +1740,7 @@ struct EqGridItem {
 }
 
 impl EqGridItem {
+    // Points per grid segment, including both ends
     const POINTS_CNT: usize = 5;
 }
 
@@ -1820,6 +1835,7 @@ struct Ground<'a> {
 }
 
 impl Ground<'_> {
+    // Azimuth step of the horizon polygon, degrees
     const AZ_STEP_DEG: usize = 5;
 }
 
@@ -1842,6 +1858,7 @@ impl MapItem for Ground<'_> {
     fn paint_projected(&self, ctx: &PaintCtx, points: &[Point2D]) -> eyre::Result<()> {
         let ground_around = self.view_point.crd.alt >= 0.0;
         if ground_around {
+            // Margin beyond the projected horizon points when filling the ground
             const RECT_EXTEND_PX: f64 = 100.0;
             let mut min_x = points.iter().map(|p| p.x).min_by(f64::total_cmp).unwrap_or_default() - RECT_EXTEND_PX;
             let mut min_y = points.iter().map(|p| p.y).min_by(f64::total_cmp).unwrap_or_default() - RECT_EXTEND_PX;
@@ -2365,4 +2382,32 @@ fn test_ra_dec_window_contains_all_points_within_theta() {
         }
     }
     assert!(checked > 100);
+}
+
+#[test]
+fn test_set_layout_font_size_without_initial_font() {
+    let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 1).unwrap();
+    let cr = gtk::cairo::Context::new(&surface).unwrap();
+    let layout = pangocairo::functions::create_layout(&cr);
+    assert!(layout.font_description().is_none());
+
+    SkyMapPainter::set_layout_font_size(&layout, 12345.0);
+
+    let font = layout.font_description().expect("font description must be set");
+    assert_eq!(font.size(), 12345);
+}
+
+#[test]
+fn test_set_layout_font_size_preserves_existing_font() {
+    let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 1).unwrap();
+    let cr = gtk::cairo::Context::new(&surface).unwrap();
+    let layout = pangocairo::functions::create_layout(&cr);
+    layout.set_font_description(Some(&pango::FontDescription::from_string("Sans Italic 10")));
+
+    SkyMapPainter::set_layout_font_size(&layout, 12345.0);
+
+    let font = layout.font_description().expect("font description must be set");
+    assert_eq!(font.size(), 12345);
+    assert_eq!(font.family().as_deref(), Some("Sans"));
+    assert_eq!(font.style(), pango::Style::Italic);
 }
