@@ -935,6 +935,10 @@ impl ItemPainter {
         obj_is_visible = false;
         for pt in &self.vp_points {
             let pt_s = ctx.screen.sphere_to_screen(pt, ctx.view_point.mag_factor);
+            if !f64::is_finite(pt_s.x) || !f64::is_finite(pt_s.y) {
+                // point at the projection antipode: skip the whole figure
+                return Ok(false);
+            }
             if !obj_is_visible
             && scr_tolerance.left < pt_s.x && pt_s.x < scr_tolerance.right
             && scr_tolerance.top < pt_s.y && pt_s.y < scr_tolerance.bottom {
@@ -1018,10 +1022,9 @@ impl ItemPainter {
         self.to_screen_pts(ctx)
     }
 
-    /// Second stage of the projection: viewpoint-space points from
-    /// `points_3d` to screen coordinates in `points_screen`, with the common
-    /// visibility tests. Unlike `paint()`, also culls figures with non-finite
-    /// projections. Returns None if the figure is culled
+    /// Second stage of the projection: viewpoint-space points to screen
+    /// coordinates in `points_screen`, with the common visibility tests.
+    /// Culls figures with non-finite projections. Returns None if culled
     fn to_screen_pts(&mut self, ctx: &PaintCtx) -> Option<&[Point2D]> {
         self.screen_points.clear();
         let mut screen_visible = false;
