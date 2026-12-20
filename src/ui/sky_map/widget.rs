@@ -147,8 +147,10 @@ impl SkymapWidget {
 
         self.evt_box.connect_button_release_event(
             clone!(@weak self as self_ => @default-return glib::Propagation::Stop,
-            move |_, _| {
-                *self_.mpress.borrow_mut() = None;
+            move |_, event| {
+                if event.button() == gdk::ffi::GDK_BUTTON_PRIMARY as u32 {
+                    *self_.mpress.borrow_mut() = None;
+                }
                 glib::Propagation::Stop
             }
         ));
@@ -164,7 +166,9 @@ impl SkymapWidget {
         self.evt_box.set_events(
             gdk::EventMask::SCROLL_MASK |
             gdk::EventMask::POINTER_MOTION_MASK |
-            gdk::EventMask::BUTTON_PRESS_MASK
+            gdk::EventMask::BUTTON_PRESS_MASK |
+            gdk::EventMask::BUTTON_RELEASE_MASK |
+            gdk::EventMask::BUTTON_MOTION_MASK
         );
     }
 
