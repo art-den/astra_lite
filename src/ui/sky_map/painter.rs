@@ -401,6 +401,18 @@ impl SkyMapPainter {
         Point2D::distance(&crd1, &crd2) / ANGLE_DIFF
     }
 
+    /// Full (major, minor) axes of a DSO ellipse in radians: catalog
+    /// defaults (missing minor falls back to major, missing major to zero)
+    /// plus the minimum-size floor applied when drawing the ellipse
+    fn dso_axes(maj_axis: Option<f32>, min_axis: Option<f32>, min_axis_value: f64) -> (f64, f64) {
+        let maj_axis = maj_axis.unwrap_or_default();
+        let min_axis = min_axis.unwrap_or(maj_axis);
+        (
+            f64::max(arcmin_to_radian(maj_axis as f64), min_axis_value),
+            f64::max(arcmin_to_radian(min_axis as f64), min_axis_value),
+        )
+    }
+
     fn paint_dso_items(
         &mut self,
         sky_map: &SkyMap,
@@ -423,19 +435,20 @@ impl SkyMapPainter {
 
             match pass {
                 PaintPass::Objects => {
-                    let probe = PointCullingProbe {
-                        coord: dso_object.crd.to_eq(),
-                        use_now_epoch: true
+                    // Bounding cap for the geometric ellipse path: catalog
+                    // axes are full diameters and set_shape uses half of them.
+                    // A failing cap proves invisibility; a passing cap only
+                    // allows the exact polygon test in paint_dso_ellipse
+                    let (maj_axis, min_axis) = Self::dso_axes(
+                        dso_object.maj_axis,
+                        dso_object.min_axis,
+                        2.0 * ctx.screen.dpmm_x() / ctx.pxls_per_rad,
+                    );
+                    let cap = SphericalCap {
+                        center: dso_object.crd.to_eq().to_sphere_pt(),
+                        radius: 0.5 * f64::max(maj_axis, min_axis),
                     };
-
-                    let is_visible_on_screen = self.item_painter.paint_if_visible(
-                        &probe,
-                        ctx,
-                        false,
-                    )?;
-
-                    // Paint ellipse around object
-                    if is_visible_on_screen {
+                    if Self::cap_visible(&cap, ctx) {
                         self.paint_dso_ellipse(dso_object, ctx)?;
                     }
                 }
@@ -458,14 +471,11 @@ impl SkyMapPainter {
         dso_object: &DsoItem,
         ctx:        &PaintCtx,
     ) -> eyre::Result<()> {
-        let maj_axis = dso_object.maj_axis.unwrap_or_default();
-        let min_axis = dso_object.min_axis.unwrap_or(maj_axis);
-        let maj_axis = arcmin_to_radian(maj_axis as f64);
-        let min_axis = arcmin_to_radian(min_axis as f64);
-
-        let min_axis_value = 2.0 * ctx.screen.dpmm_x() / ctx.pxls_per_rad;
-        let maj_axis = maj_axis.max(min_axis_value);
-        let min_axis = min_axis.max(min_axis_value);
+        let (maj_axis, min_axis) = Self::dso_axes(
+            dso_object.maj_axis,
+            dso_object.min_axis,
+            2.0 * ctx.screen.dpmm_x() / ctx.pxls_per_rad,
+        );
 
         // +PI/2 lands the ellipse major axis on the catalog position angle
         let angle = dso_object.angle.unwrap_or_default() as f64 + PI * 0.5;
@@ -1934,25 +1944,6 @@ impl MapItem for CompassLabel<'_> {
 }
 
 
-struct PointCullingProbe {
-    coord: EqCoord,
-    use_now_epoch: bool,
-}
-
-impl MapItem for PointCullingProbe {
-    fn needs_now_epoch_conversion(&self) -> bool {
-        self.use_now_epoch
-    }
-
-    fn point_count(&self) -> usize {
-        1
-    }
-
-    fn point_crd(&self, _index: usize) -> ItemCrd {
-        ItemCrd::Eq(self.coord)
-    }
-}
-
 struct TelescopeCrosshairPainter {
     crd: EqCoord,
 }
@@ -2343,6 +2334,30 @@ fn test_cap_helper_branches() {
     ));
     // Screen: z-limit branch (theta_c > radius + 120 deg)
     assert!(!cap_circle_visible(&Point3D { x: 0.0, y: 0.0, z: f64::cos(degree_to_radian(150.0)) }, 0.1, 608.0, &test_screen()));
+}
+
+#[test]
+fn test_dso_axes_defaults_and_floor() {
+    // Missing minor falls back to major
+    let (maj, min) = SkyMapPainter::dso_axes(Some(178.0), None, 0.001);
+    assert!((maj - arcmin_to_radian(178.0)).abs() < 1e-12);
+    assert_eq!(maj, min);
+    // Missing axes fall back to the minimum-size floor
+    assert_eq!(SkyMapPainter::dso_axes(None, None, 0.001), (0.001, 0.001));
+    // The floor raises a tiny catalog axis
+    assert_eq!(SkyMapPainter::dso_axes(Some(0.1), Some(0.1), 0.001), (0.001, 0.001));
+}
+
+#[test]
+fn test_cap_circle_visible_when_centre_outside_tolerance() {
+    // M31-like case at mag_factor 10: the centre projects 780 px from the
+    // screen centre, beyond the 715.6 px tolerance edge, but the semi-major
+    // axis (89 arcmin) projects to ~84 px and reaches the tolerance rect
+    let screen = test_screen();
+    let theta = 2.0 * f64::atan(780.0 / 6400.0);
+    let centre = Point3D { x: 0.0, y: f64::sin(theta), z: f64::cos(theta) };
+    assert!(screen.sphere_to_screen(&centre, 10.0).x > screen.tolerance.right);
+    assert!(cap_circle_visible(&centre, arcmin_to_radian(89.0), 6400.0, &screen));
 }
 
 #[cfg(test)]
