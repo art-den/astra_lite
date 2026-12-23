@@ -6,8 +6,7 @@ use crate::{utils::math::linear_interpolate, sky_math::math::*};
 use super::{consts::*, data::*, painter::*, utils::*};
 
 struct MousePressedData {
-    hcrd:  HorizCoord,
-    vp:    ViewPoint,
+    grabbed_pt: Point3D,
 }
 
 struct AnimatedGotoCrdData {
@@ -194,11 +193,9 @@ impl SkymapWidget {
         let Some(sphere_pt) = sphere_pt else { return; };
         let cvt = SphereToScreenCvt::new(&vp.crd);
         let pt = cvt.remove_viewpoint(&sphere_pt);
-        let hcrd = HorizCoord::from_sphere_pt(&pt);
 
         *self.mpress.borrow_mut() = Some(MousePressedData {
-            hcrd,
-            vp: self.view_point.borrow().clone(),
+            grabbed_pt: pt,
         });
     }
 
@@ -270,21 +267,28 @@ impl SkymapWidget {
         let Some((x, y)) = event.coords() else {
             return glib::Propagation::Proceed;
         };
-        let Some(mpress) = &*self.mpress.borrow() else {
-            return glib::Propagation::Proceed;
+        let grabbed_pt = {
+            let mpress = self.mpress.borrow();
+            let Some(mpress) = &*mpress else {
+                return glib::Propagation::Proceed;
+            };
+            mpress.grabbed_pt.clone()
         };
         let scr = Screen::new(&self.draw_area);
 
         let mut vp = self.view_point.borrow_mut();
         let sphere_pt = scr.screen_to_sphere(&Point2D {x, y}, vp.mag_factor);
         let Some(sphere_pt) = sphere_pt else { return glib::Propagation::Stop; };
-        let cvt = SphereToScreenCvt::new(&mpress.vp.crd);
-        let pt = cvt.remove_viewpoint(&sphere_pt);
-        let hcrd = HorizCoord::from_sphere_pt(&pt);
+        let Some(new_crd) = solve_drag_viewpoint(&vp.crd, &grabbed_pt, &sphere_pt) else {
+            let cvt = SphereToScreenCvt::new(&vp.crd);
+            let reanchored_pt = cvt.remove_viewpoint(&sphere_pt);
+            *self.mpress.borrow_mut() = Some(MousePressedData {
+                grabbed_pt: reanchored_pt,
+            });
+            return glib::Propagation::Stop;
+        };
 
-        vp.crd.az = mpress.vp.crd.az + mpress.hcrd.az - hcrd.az;
-        vp.crd.alt = mpress.vp.crd.alt + mpress.hcrd.alt - hcrd.alt;
-        vp.crd.alt = vp.crd.alt.clamp(MIN_ALT, MAX_ALT);
+        vp.crd = new_crd;
         *self.center_crd.borrow_mut() = None;
         self.draw_area.queue_draw();
         glib::Propagation::Stop

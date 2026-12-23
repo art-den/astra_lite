@@ -163,7 +163,7 @@ pub struct PaintRequest<'a> {
 // Total number of sky zones: RA keys x Dec keys
 const ZONE_COUNT: usize = SkyZoneKey::RA_COUNT * SkyZoneKey::DEC_COUNT;
 
-/// Viewpoint-space `z >= -0.5` is an angle of at most 120 deg from the view centre
+/// Viewpoint-space `z >= MIN_VIEWPOINT_Z` is an angle of at most 120 deg from the view centre
 const Z_LIMIT_ANGLE: f64 = 2.0 * PI / 3.0;
 
 pub struct SkyMapPainter {
@@ -931,7 +931,7 @@ impl ItemPainter {
 
             let crd_vp = ctx.sphere_scr_cvt.apply_viewpoint(&sphere_pt);
 
-            invisible |= crd_vp.z < -0.5;
+            invisible |= crd_vp.z < MIN_VIEWPOINT_Z;
 
             if !invisible {
                 obj_is_visible = true;
@@ -1007,7 +1007,7 @@ impl ItemPainter {
             sphere_pt = ctx.epoch_cvt.convert_pt(&sphere_pt);
             ctx.eq_sphere_cvt.apply(&mut sphere_pt);
             let crd_vp = ctx.sphere_scr_cvt.apply_viewpoint(&sphere_pt);
-            if sphere_pt.x >= 0.0 && crd_vp.z >= -0.5 {
+            if sphere_pt.x >= 0.0 && crd_vp.z >= MIN_VIEWPOINT_Z {
                 sphere_visible = true;
             }
             self.vp_points.push(crd_vp);
@@ -1026,7 +1026,7 @@ impl ItemPainter {
         let mut sphere_visible = false;
         for sphere_pt in pts {
             let crd_vp = ctx.sphere_scr_cvt.apply_viewpoint(sphere_pt);
-            if sphere_pt.x >= 0.0 && crd_vp.z >= -0.5 {
+            if sphere_pt.x >= 0.0 && crd_vp.z >= MIN_VIEWPOINT_Z {
                 sphere_visible = true;
             }
             self.vp_points.push(crd_vp);
