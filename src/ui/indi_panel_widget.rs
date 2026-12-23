@@ -794,16 +794,21 @@ impl IndiPanelWidget {
                     .upcast()
             };
         grid.attach(&bx, 1, *next_row, 5, 1);
+        let writable = property.permission != indi::PropPermission::RO;
+        let all_elem_names: Vec<Arc<String>> =
+            property.elements.iter().map(|elem| Arc::clone(&elem.name)).collect();
         for elem in &property.elements {
             let indi = Arc::clone(indi);
             let device_string = property.device.to_string();
             let prop_name_string = property.name.to_string();
             let elem_name = elem.name.clone();
             let label_text = elem.label.as_deref().unwrap_or(&elem.name);
-            let data = if *rule != indi::SwitchRule::AnyOfMany {
+            let data = match *rule {
+                indi::SwitchRule::OneOfMany => {
                 let button = gtk::ToggleButton::builder()
                     .label(label_text)
                     .visible(true)
+                    .sensitive(writable)
                     .build();
                 bx.add(&button);
                 let one_btn = property.elements.len() == 1;
@@ -819,7 +824,7 @@ impl IndiPanelWidget {
                         // the bracket makes that re-entry hit the `is_sensitive` guard above.
                         btn.set_sensitive(false);
                         btn.set_active(false);
-                        btn.set_sensitive(true);
+                        btn.set_sensitive(writable);
                     } else {
                         // Stays insensitive until the server echo re-enables the
                         // button in `show_switch_property_values()`.
@@ -827,21 +832,48 @@ impl IndiPanelWidget {
                     }
                 });
                 UiIndiPropElemData::Switch(UiIndiPropSwitchElem::Button(button))
-            } else {
-                let button = gtk::CheckButton::builder()
-                    .label(label_text)
-                    .visible(true)
-                    .build();
-                bx.add(&button);
-                button.connect_active_notify(move |btn| {
-                    if !btn.is_sensitive() { return; }
-                    _ = indi.command_set_switch_property(
-                        &device_string,
-                        &prop_name_string,
-                        &[(&elem_name, btn.is_active())]
-                    );
-                });
-                UiIndiPropElemData::Switch(UiIndiPropSwitchElem::Check(button))
+                }
+                indi::SwitchRule::AtMostOne => {
+                    let button = gtk::ToggleButton::builder()
+                        .label(label_text)
+                        .visible(true)
+                        .sensitive(writable)
+                        .build();
+                    bx.add(&button);
+                    let all_names = all_elem_names.clone();
+                    button.connect_active_notify(move |btn| {
+                        if !btn.is_sensitive() { return; }
+                        let is_active = btn.is_active();
+                        // Send the full vector: the driver is not required to
+                        // turn the previously active element off.
+                        let values: Vec<(&str, bool)> = all_names.iter()
+                            .map(|name| (name.as_str(), name.as_str() == elem_name.as_str() && is_active))
+                            .collect();
+                        _ = indi.command_set_switch_property(
+                            &device_string,
+                            &prop_name_string,
+                            &values
+                        );
+                    });
+                    UiIndiPropElemData::Switch(UiIndiPropSwitchElem::Button(button))
+                }
+                indi::SwitchRule::AnyOfMany => {
+                    let button = gtk::CheckButton::builder()
+                        .label(label_text)
+                        .visible(true)
+                        .sensitive(writable)
+                        .build();
+                    bx.add(&button);
+                    button.connect_active_notify(move |btn| {
+                        if !btn.is_sensitive() { return; }
+                        _ = indi.command_set_switch_property(
+                            &device_string,
+                            &prop_name_string,
+                            &[(&elem_name, btn.is_active())]
+                        );
+                    });
+                    UiIndiPropElemData::Switch(UiIndiPropSwitchElem::Check(button))
+                }
             };
             result.push(UiIndiPropElem{
                 name: elem.name.clone(),
@@ -946,8 +978,8 @@ impl IndiPanelWidget {
                 if indi_prop.permission != indi::PropPermission::WO {
                     Self::show_num_property_values(ui_prop, indi_prop)
                 },
-            indi::PropType::Switch(rule) =>
-                Self::show_switch_property_values(ui_prop, indi_prop, rule),
+            indi::PropType::Switch(_) =>
+                Self::show_switch_property_values(ui_prop, indi_prop),
             indi::PropType::Blob =>
                 Self::show_blob_property_values(ui_prop, indi_prop),
             indi::PropType::Light =>
@@ -998,8 +1030,8 @@ impl IndiPanelWidget {
     fn show_switch_property_values(
         ui_prop:   &UiIndiProp,
         indi_prop: &indi::Property,
-        _rule:     &indi::SwitchRule,
     ) {
+        let writable = indi_prop.permission != indi::PropPermission::RO;
         for ui_elem in &ui_prop.elements {
             let indi_elem = indi_prop.elements.iter().find(|p| p.name == ui_elem.name);
             let Some(indi_elem) = indi_elem else { continue; };
@@ -1015,16 +1047,15 @@ impl IndiPanelWidget {
                     if button.is_active() != *value {
                         button.set_sensitive(false);
                         button.set_active(*value);
-                        button.set_sensitive(true);
-                    }
-                    if !button.is_sensitive() {
-                        button.set_sensitive(true);
+                        button.set_sensitive(writable);
+                    } else if button.is_sensitive() != writable {
+                        button.set_sensitive(writable);
                     }
                 }
                 UiIndiPropSwitchElem::Check(check) => {
                     check.set_sensitive(false);
                     check.set_active(*value);
-                    check.set_sensitive(true);
+                    check.set_sensitive(writable);
                 },
             }
         }
