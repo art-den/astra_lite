@@ -352,7 +352,8 @@ fn draw_left_axis(
     let (y_start_idx, y_end_idx) = tick_indices(range.min_y, range.max_y, y_div);
     let min_max_eq = range.min_y == range.max_y;
     for y_idx in y_start_idx..=y_end_idx {
-        let y = y_idx as f64 * y_div;
+        // Flat axis: label the data value itself, not a padded grid step.
+        let y = if min_max_eq { range.min_y } else { y_idx as f64 * y_div };
         if !y.is_finite()
             || (!min_max_eq && (y > range.max_y || y < range.min_y))
         {
@@ -416,7 +417,8 @@ fn draw_bottom_axis(
     let (x_start_idx, x_end_idx) = tick_indices(range.min_x, range.max_x, x_div);
     let min_max_eq = range.min_x == range.max_x;
     for x_idx in x_start_idx..=x_end_idx {
-        let x = x_idx as f64 * x_div;
+        // Flat axis: label the data value itself, not a padded grid step.
+        let x = if min_max_eq { range.min_x } else { x_idx as f64 * x_div };
         if !x.is_finite()
             || (!min_max_eq && (x > range.max_x || x < range.min_x))
         {
