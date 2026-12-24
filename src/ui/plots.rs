@@ -466,6 +466,9 @@ fn calc_div(range: f64, max_cnt: f64) -> f64 {
     }
     let div_set = [ 1.0, 0.5, 0.4, 0.25, 0.2 ];
     let mut mul = f64::powf(10_f64, range.log10().round()) / 10.0;
+    // Subnormal ranges underflow the decade below to `mul == 0.0`, and
+    // `mul *= 10.0` can never revive it, so the loop below would spin forever.
+    if !(mul.is_finite() && mul > 0.0) { return range; }
     loop {
         for &div in div_set.iter().rev() {
             let value = mul * div;
