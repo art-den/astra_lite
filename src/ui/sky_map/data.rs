@@ -1104,19 +1104,23 @@ impl SkyMap {
         let mut mag_decompressor = ValuesDecompressor::new();
         let mut bv_decompressor = ValuesDecompressor::new();
 
+        // Accumulate in a temporary vec: the caller retries a failed load from another path
+        let mut stars = Vec::new();
         for _ in 0..stars_count {
             let ra = ra_decompressor.read_u32(&mut bit_reader)?;
             let dec = dec_decompressor.read_i32(&mut bit_reader)?;
             let mag = mag_decompressor.read_i32(&mut bit_reader)? as f64 / 100.0;
             let bv = bv_decompressor.read_i32(&mut bit_reader)? as f64 / 100.0;
-            let star_data = StarData {
+            stars.push(StarData {
                 crd: ObjEqCoord::new_from_int(ra, dec),
                 mag: ObjMagnitude::new(mag as f32),
                 bv:  StarBV::new(bv as f32),
-            };
-            self.stars.add_star(star_data, None, None, None);
+            });
         }
 
+        for star_data in stars {
+            self.stars.add_star(star_data, None, None, None);
+        }
         self.stars.sort_stars_by_mag();
         Ok(())
     }
