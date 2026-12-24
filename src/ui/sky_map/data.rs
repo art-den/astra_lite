@@ -907,10 +907,17 @@ impl SkyMap {
         &self.constellations
     }
 
+    /// Merge `other` into `self` as a union: data from both maps is kept.
     pub fn merge_other_skymaps(&mut self, other: &Self) {
         self.objects.extend_from_slice(&other.objects);
         self.outlines.extend_from_slice(&other.outlines);
-        self.constellations = other.constellations.clone();
+
+        for (id, parts) in &other.constellations {
+            let dst = self.constellations.entry(*id).or_default();
+            for part in parts {
+                add_part(dst, part.clone());
+            }
+        }
 
         for (key, star_zone) in &other.stars.zones {
             self.stars.zones.entry(*key)
