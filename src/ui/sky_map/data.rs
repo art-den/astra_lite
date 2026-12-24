@@ -1171,7 +1171,7 @@ impl SkyMap {
                 .collect::<Vec<_>>();
             let parse_coords = |ra_str: &str, dec_str: &str| -> eyre::Result<(f64, f64)> {
                 let ra = hour_to_radian( ra_str.parse::<f64>()?);
-                let dec = hour_to_radian(dec_str.parse::<f64>()?);
+                let dec = degree_to_radian(dec_str.parse::<f64>()?);
                 Ok((ra, dec))
             };
             match *line_items.as_slice() {
