@@ -1011,9 +1011,11 @@ impl IndiPanelWidget {
             let UiIndiPropElemData::Num(num_data) = &ui_elem.data else { return false; };
             num_data.spin.as_ref().is_some_and(|spin| spin.has_focus())
         });
-        for (ui_elem, elem_info) in izip!(&ui_prop.elements, &indi_prop.elements) {
+        for ui_elem in &ui_prop.elements {
+            let indi_elem = indi_prop.elements.iter().find(|p| p.name == ui_elem.name);
+            let Some(indi_elem) = indi_elem else { continue; };
             let UiIndiPropElemData::Num(num_data) = &ui_elem.data else { continue; };
-            let indi::PropValue::Num(num_value) = &elem_info.value else { continue; };
+            let indi::PropValue::Num(num_value) = &indi_elem.value else { continue; };
             if let Some(cur_value) = &num_data.cur_value {
                 let num_format = indi::NumFormat::new_from_indi_format(&num_value.format);
                 cur_value.set_text(&num_format.value_to_string(num_value.value));
