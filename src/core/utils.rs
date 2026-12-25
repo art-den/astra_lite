@@ -41,6 +41,10 @@ pub struct FileNameUtils {
     // Unsupported settings are omitted from master file names
     gain_supported: bool,
     offset_supported: bool,
+    // Requested binning is clamped to what the camera can actually deliver,
+    // so creation and lookup names agree
+    binning_supported: bool,
+    max_binning: usize,
 }
 
 impl FileNameUtils {
@@ -51,6 +55,12 @@ impl FileNameUtils {
         self.cooler_supported = camera.is_cooler_supported().unwrap_or(false);
         self.gain_supported = camera.is_gain_supported().unwrap_or(false);
         self.offset_supported = camera.is_offset_supported().unwrap_or(false);
+        self.binning_supported = camera.is_binning_supported().unwrap_or(false);
+        self.max_binning = if self.binning_supported {
+            camera.max_binning().map(|(x, y)| usize::min(x, y)).unwrap_or(1)
+        } else {
+            1
+        };
 
         self.sensor_width = sensor_width;
         self.sensor_height = sensor_height;
@@ -59,6 +69,11 @@ impl FileNameUtils {
     /// Sanitized folder name of the camera initialized by `init()`
     pub fn camera_dir_name(&self) -> &str {
         &self.camera_name
+    }
+
+    /// Requested binning clamped to the camera capabilities recorded by `init()`
+    pub fn effective_binning(&self, requested: Binning) -> Binning {
+        requested.effective(self.binning_supported, self.max_binning)
     }
 
     /// Single gate for the temperature suffix in file/folder names:
@@ -110,9 +125,11 @@ impl FileNameUtils {
     ) -> String {
         match to_calibrate {
             FileNameArg::Options(opts) => {
+                let binning = self.effective_binning(opts.frame.binning);
                 let (img_width, img_height) = opts.frame.active_sensor_size(
                     self.sensor_width,
                     self.sensor_height,
+                    binning,
                 );
                 let temperature = Self::setpoint_for_naming(
                     self.cooler_supported,
@@ -126,7 +143,7 @@ impl FileNameUtils {
                     self.offset_supported.then_some(opts.frame.offset),
                     img_width,
                     img_height,
-                    opts.frame.binning.get_ratio() as i32,
+                    binning.get_ratio() as i32,
                     temperature
                 )
             }
@@ -170,13 +187,15 @@ impl FileNameUtils {
         let camera = self.camera_folder_key(args);
         let defect_pixels_file_name = match args {
             FileNameArg::Options(opts) => {
+                let binning = self.effective_binning(opts.frame.binning);
                 let (img_width, img_height) = opts.frame.active_sensor_size(
                     self.sensor_width,
                     self.sensor_height,
+                    binning,
                 );
                 Self::defect_pixels_file_name_impl(
                     img_width, img_height,
-                    opts.frame.binning.get_ratio() as i32,
+                    binning.get_ratio() as i32,
                 )
             }
             FileNameArg::RawInfo{info, ..} => Self::defect_pixels_file_name_impl(
@@ -197,9 +216,11 @@ impl FileNameUtils {
         date:        DateTime<Utc>, // used for flat frames
         cam_options: &CamOptions,
     ) -> String {
+        let binning = self.effective_binning(cam_options.frame.binning);
         let (img_width, img_height) = cam_options.frame.active_sensor_size(
             self.sensor_width,
             self.sensor_height,
+            binning,
         );
         let temperature = Self::setpoint_for_naming(
             self.cooler_supported,
@@ -213,7 +234,7 @@ impl FileNameUtils {
             cam_options.frame.offset,
             img_width,
             img_height,
-            cam_options.frame.binning.get_ratio() as i32,
+            binning.get_ratio() as i32,
             temperature,
         )
     }
@@ -408,6 +429,8 @@ mod tests {
             cooler_supported: true,
             gain_supported: true,
             offset_supported: true,
+            binning_supported: true,
+            max_binning: 4,
         }
     }
 
@@ -441,6 +464,70 @@ mod tests {
             FrameType::Darks
         );
         assert_eq!(name, "dark_30s_g100_offs10_500x400_bin2x2.fit");
+    }
+
+    #[test]
+    fn test_master_file_name_clamps_binning_to_camera() {
+        let mut utils = fn_utils();
+        let mut opts = dark_opts();
+        opts.ctrl.enable_cooler = false;
+
+        // Binning unsupported: named as a full-size 1x1 frame
+        utils.binning_supported = false;
+        assert_eq!(
+            utils.master_only_file_name(None, &FileNameArg::Options(&opts), FrameType::Darks),
+            "dark_30s_g100_offs10_1000x800.fit"
+        );
+
+        // Max bin 1: same fallback
+        utils.binning_supported = true;
+        utils.max_binning = 1;
+        assert_eq!(
+            utils.master_only_file_name(None, &FileNameArg::Options(&opts), FrameType::Darks),
+            "dark_30s_g100_offs10_1000x800.fit"
+        );
+
+        // Bin4 requested but max is 2: named as bin2x2
+        opts.frame.binning = Binning::Bin4;
+        utils.max_binning = 2;
+        assert_eq!(
+            utils.master_only_file_name(None, &FileNameArg::Options(&opts), FrameType::Darks),
+            "dark_30s_g100_offs10_500x400_bin2x2.fit"
+        );
+    }
+
+    #[test]
+    fn test_defect_pixels_and_raw_dir_clamp_binning_to_camera() {
+        let mut utils = fn_utils();
+        let mut opts = dark_opts();
+        opts.ctrl.enable_cooler = false;
+
+        // Binning unsupported: full-size name without a bin suffix
+        utils.binning_supported = false;
+        assert_eq!(
+            utils.defect_pixels_file_name(&FileNameArg::Options(&opts), Path::new("/lib"))
+                .to_str().unwrap().replace('\\', "/"),
+            "/lib/Cam A/defect_pixels_1000x800.txt"
+        );
+        let date = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        assert_eq!(
+            utils.raw_file_dest_dir(date, &opts),
+            "light_2023-11-14__30s_g100_offs10_1000x800"
+        );
+
+        // Bin4 requested but max is 2: both names use bin2x2
+        utils.binning_supported = true;
+        utils.max_binning = 2;
+        opts.frame.binning = Binning::Bin4;
+        assert_eq!(
+            utils.defect_pixels_file_name(&FileNameArg::Options(&opts), Path::new("/lib"))
+                .to_str().unwrap().replace('\\', "/"),
+            "/lib/Cam A/defect_pixels_500x400_bin2x2.txt"
+        );
+        assert_eq!(
+            utils.raw_file_dest_dir(date, &opts),
+            "light_2023-11-14__30s_g100_offs10_500x400_bin2x2"
+        );
     }
 
     #[test]

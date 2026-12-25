@@ -3,7 +3,7 @@ use std::{collections::VecDeque, sync::{Arc, Mutex}};
 use serde::{Serialize, Deserialize};
 
 use crate::{
-    core::{ mode_camera::{CameraMode, TakingPicturesMode}, mode_waiting::WaitingMode, raw_calibration::RawCalibration}, hal::Camera, options::*
+    core::{cam_ctrl::binning_capabilities, mode_camera::{CameraMode, TakingPicturesMode}, mode_waiting::WaitingMode, raw_calibration::RawCalibration}, hal::Camera, options::*
 };
 
 use super::{engine::*, events::Progress};
@@ -43,6 +43,25 @@ pub fn is_valid_exposure(v: f64) -> bool {
     v.is_finite() && v > 0.0
 }
 
+/// Requested binnings clamped to the camera, duplicates collapsed
+/// (e.g. Bin2 and Bin4 both falling back to Orig become one entry)
+fn effective_binnings(binnings: Vec<Binning>, camera: &Arc<dyn Camera + Send + Sync>) -> eyre::Result<Vec<Binning>> {
+    let (supported, max_bin) = binning_capabilities(camera)?;
+    Ok(clamp_binnings(binnings, supported, max_bin))
+}
+
+/// Pure clamp + dedup of requested binnings (see `effective_binnings`)
+fn clamp_binnings(binnings: Vec<Binning>, supported: bool, max_bin: usize) -> Vec<Binning> {
+    let mut result = Vec::new();
+    for binning in binnings {
+        let effective = binning.effective(supported, max_bin);
+        if !result.contains(&effective) {
+            result.push(effective);
+        }
+    }
+    result
+}
+
 impl DefectPixelsOptions {
     pub fn create_program(
         &self,
@@ -53,6 +72,7 @@ impl DefectPixelsOptions {
 
         let mut binnings = self.binning.get_binnings();
         if binnings.is_empty() { binnings.push( cam_opts.frame.binning); }
+        let binnings = effective_binnings(binnings, camera)?;
         let mut crops = self.crop.get_crops();
         if crops.is_empty() { crops.push(cam_opts.frame.crop); }
 
@@ -144,6 +164,7 @@ impl MasterDarksOptions {
         let offsets = get(&self.offset, cam_opts.frame.offset as f64);
         let mut binnings = self.binning.get_binnings();
         if binnings.is_empty() { binnings.push( cam_opts.frame.binning); }
+        let binnings = effective_binnings(binnings, camera)?;
         let mut crops = self.crop.get_crops();
         if crops.is_empty() { crops.push(cam_opts.frame.crop); }
 
@@ -225,6 +246,7 @@ impl MasterBiasesOptions {
         let offsets = get(&self.offset, cam_opts.frame.offset as f64);
         let mut binnings = self.binning.get_binnings();
         if binnings.is_empty() { binnings.push( cam_opts.frame.binning); }
+        let binnings = effective_binnings(binnings, camera)?;
         let mut crops = self.crop.get_crops();
         if crops.is_empty() { crops.push(cam_opts.frame.crop); }
 
@@ -431,7 +453,25 @@ impl Mode for DarkCreationMode {
 
 #[cfg(test)]
 mod tests {
-    use super::multiple_of_5;
+    use super::{clamp_binnings, multiple_of_5, Binning};
+
+    #[test]
+    fn clamp_binnings_deduplicates_collapsed_binnings() {
+        // Unsupported binning: everything collapses to a single Orig entry
+        assert_eq!(
+            clamp_binnings(vec![Binning::Orig, Binning::Bin2, Binning::Bin4], false, 4),
+            vec![Binning::Orig]
+        );
+        // Bin4 clamps to Bin2, duplicating the explicit Bin2 entry; order kept
+        assert_eq!(
+            clamp_binnings(vec![Binning::Bin2, Binning::Bin4, Binning::Orig], true, 2),
+            vec![Binning::Bin2, Binning::Orig]
+        );
+        assert_eq!(
+            clamp_binnings(vec![Binning::Bin4], true, 4),
+            vec![Binning::Bin4]
+        );
+    }
 
     #[test]
     fn multiple_of_5_rounds_up_and_saturates() {

@@ -1,7 +1,7 @@
 use std::{any::Any, path::PathBuf, sync::{Arc, RwLock}};
 use chrono::Utc;
 use crate::{
-    core::{cam_ctrl::take_shot, live_stacking::LiveStacking, mode_focusing::{FocusingErrorReaction, FocusingMode}, mode_waiting::WaitingMode}, guiding::external_guider::*, hal::{Camera, CameraFeatures, CameraShot, Focuser, FrameType, Telescope}, image::{histogram::*, image_stacker::ImageStackingMode, io::save_raw_image_to_fits_file, raw::RawImage, raw_stacker::*, stars_offset::*}, options::*, utils::{io_utils::*, log_utils::{log_if_error, TimeLogger}}
+    core::{cam_ctrl::{log_binning_fallback, take_shot}, live_stacking::LiveStacking, mode_focusing::{FocusingErrorReaction, FocusingMode}, mode_waiting::WaitingMode}, guiding::external_guider::*, hal::{Camera, CameraFeatures, CameraShot, Focuser, FrameType, Telescope}, image::{histogram::*, image_stacker::ImageStackingMode, io::save_raw_image_to_fits_file, raw::RawImage, raw_stacker::*, stars_offset::*}, options::*, utils::{io_utils::*, log_utils::{log_if_error, TimeLogger}}
 };
 
 use super::{
@@ -1329,6 +1329,10 @@ impl Mode for TakingPicturesMode {
         drop(options);
 
         self.fname_utils.init(&(self.camera.clone() as Arc<_>));
+        log_binning_fallback(
+            self.cam_options.frame.binning,
+            self.fname_utils.effective_binning(self.cam_options.frame.binning),
+        );
         self.generate_output_file_names()?;
 
         if self.flags.use_raw_stacker {

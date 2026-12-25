@@ -2,7 +2,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::{
     core::{
-        cam_ctrl::take_shot, engine::*, frame_processing::*, preview::Preview,
+        cam_ctrl::{clamp_frame_binning, take_shot}, engine::*, frame_processing::*, preview::Preview,
     }, hal::{Camera, CcdPurpose, FrameType, Hal, Telescope}, image::stars::StarItems, options::*, plate_solve::*, sky_math::math::*, utils::log_utils::log_if_error,
 };
 
@@ -38,6 +38,7 @@ impl PlatesolveMode {
         cam_opts.frame.frame_type = FrameType::Lights;
         cam_opts.frame.exp_main = opts.plate_solver.exposure;
         cam_opts.frame.binning = opts.plate_solver.bin;
+        clamp_frame_binning(&camera, &mut cam_opts.frame)?;
         cam_opts.frame.gain = gain_to_value(
             opts.plate_solver.gain,
             opts.cam.frame.gain,
@@ -145,7 +146,10 @@ impl PlatesolveMode {
 
         let (pixel_size_x, pixel_size_y) = self.camera.pixel_size_um()?;
         let (sensor_width, sensor_height) = self.camera.ccd_size()?;
-        let (frame_width, _) = options.cam.frame.active_sensor_size(sensor_width, sensor_height);
+        // `frame_width` already divides by `bin_ratio`, so multiplying back
+        // cancels it: the result is the cropped width (up to bin-1 px short
+        // from integer division), binning-independent
+        let (frame_width, _) = options.cam.frame.active_sensor_size(sensor_width, sensor_height, options.cam.frame.binning);
         let bin_ratio = options.cam.frame.binning.get_ratio();
 
         if pixel_size_x == pixel_size_y {

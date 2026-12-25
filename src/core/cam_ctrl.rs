@@ -1,6 +1,42 @@
 use std::sync::Arc;
 
-use crate::{core::engine::EngineModes, hal::{Camera, CameraInfo, CcdPurpose, Hal}, options::{CamCtrlOptions, FrameOptions, Options}, utils::log_utils::log_if_error};
+use crate::{core::engine::EngineModes, hal::{Camera, CameraInfo, CcdPurpose, Hal}, options::{Binning, CamCtrlOptions, FrameOptions, Options}, utils::log_utils::log_if_error};
+
+/// (supported, max bin ratio) for this camera; max is `min(max_x, max_y)`,
+/// or 1 when binning is unsupported or the `max_binning()` query fails
+/// (`is_binning_supported()` errors propagate)
+pub fn binning_capabilities(camera: &Arc<dyn Camera + Send + Sync>) -> eyre::Result<(bool, usize)> {
+    let supported = camera.is_binning_supported()?;
+    let max_bin = if supported {
+        camera.max_binning().map(|(x, y)| usize::min(x, y)).unwrap_or(1)
+    } else {
+        1
+    };
+    Ok((supported, max_bin))
+}
+
+/// Warn when a requested binning had to be clamped to the camera's capabilities
+pub fn log_binning_fallback(requested: Binning, effective: Binning) {
+    if requested != effective {
+        log::warn!(
+            "Requested binning {} is not available on this camera, using {}",
+            requested.to_str(),
+            effective.to_str()
+        );
+    }
+}
+
+/// Clamp `frame.binning` to what the camera can deliver, logging the fallback
+pub fn clamp_frame_binning(
+    camera: &Arc<dyn Camera + Send + Sync>,
+    frame:  &mut FrameOptions,
+) -> eyre::Result<()> {
+    let requested = frame.binning;
+    let (supported, max_bin) = binning_capabilities(camera)?;
+    frame.binning = requested.effective(supported, max_bin);
+    log_binning_fallback(requested, frame.binning);
+    Ok(())
+}
 
 pub fn take_shot(
     camera:    &Arc<dyn Camera + Send + Sync>,
@@ -32,9 +68,9 @@ pub fn take_shot(
 
     // Binning
 
-    let mut binning = 1;
-    if camera.is_binning_supported()? {
-        binning = frame.binning.get_ratio();
+    let (binning_supported, max_bin) = binning_capabilities(camera)?;
+    let binning = frame.binning.effective(binning_supported, max_bin).get_ratio();
+    if binning_supported {
         camera.set_binning(binning, binning)?;
     }
 
@@ -48,6 +84,7 @@ pub fn take_shot(
         let (width, height) = camera.ccd_size()?;
         // Floor both the size and the origin to the bin grid: the ROI stays inside the sensor
         // and the delivered frame keeps matching `FrameOptions::active_sensor_size()`
+        // for the effective (camera-clamped) binning
         let align_to_binning = |size| binning * (size / binning);
         let crop_width = align_to_binning(frame.crop.translate(width));
         let crop_height = align_to_binning(frame.crop.translate(height));

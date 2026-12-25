@@ -1,7 +1,7 @@
 use std::sync::{Arc, RwLock};
 use serde::{Serialize, Deserialize};
 use crate::{
-    core::{cam_ctrl::take_shot, consts::*, events::*, frame_processing::*, preview::Preview}, hal::{Camera, FrameType, Telescope}, image::{image::Image, info::LightFrameInfo, stars::{StarItems, Stars}, stars_offset::Point}, options::*, plate_solve::*, sky_math::math::*, utils::log_utils::log_if_error,
+    core::{cam_ctrl::{clamp_frame_binning, take_shot}, consts::*, events::*, frame_processing::*, preview::Preview}, hal::{Camera, FrameType, Telescope}, image::{image::Image, info::LightFrameInfo, stars::{StarItems, Stars}, stars_offset::Point}, options::*, plate_solve::*, sky_math::math::*, utils::log_utils::log_if_error,
 };
 use ::indi::value_to_sexagesimal;
 use super::{engine::*, events::EventHandlers, utils::*};
@@ -81,6 +81,7 @@ impl GotoMode {
             cam_opts.frame.frame_type = FrameType::Lights;
             cam_opts.frame.exp_main = opts.plate_solver.exposure;
             cam_opts.frame.binning = opts.plate_solver.bin;
+            clamp_frame_binning(&camera, &mut cam_opts.frame)?;
             cam_opts.frame.gain = gain_to_value(
                 opts.plate_solver.gain,
                 opts.cam.frame.gain,

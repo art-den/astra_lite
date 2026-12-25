@@ -53,6 +53,19 @@ impl Binning {
         }
     }
 
+    /// Largest binning the camera can actually deliver: `Orig` when binning is
+    /// unsupported, otherwise the largest of {1, 2, 4} not exceeding both the
+    /// requested binning and `max_bin` (callers pass the smaller of the x/y maxima)
+    pub fn effective(self, supported: bool, max_bin: usize) -> Self {
+        if !supported { return Self::Orig; }
+        let limit = usize::min(self.get_ratio(), max_bin);
+        match limit {
+            4.. => Self::Bin4,
+            2.. => Self::Bin2,
+            _   => Self::Orig,
+        }
+    }
+
     pub fn from_active_id(active_id: Option<&str>) -> Self {
         match active_id {
             Some("2") => Self::Bin2,
@@ -168,10 +181,12 @@ impl FrameOptions {
         }
     }
 
-    pub fn active_sensor_size(&self, sensor_width: usize, sensor_height: usize) -> (usize, usize) {
+    /// Cropped sensor size in delivered pixels; pass the effective,
+    /// camera-clamped binning, not the requested one
+    pub fn active_sensor_size(&self, sensor_width: usize, sensor_height: usize, binning: Binning) -> (usize, usize) {
         let cropped_width = self.crop.translate(sensor_width);
         let cropped_height = self.crop.translate(sensor_height);
-        let bin = self.binning.get_ratio();
+        let bin = binning.get_ratio();
         (cropped_width/bin, cropped_height/bin)
     }
 }
@@ -214,6 +229,25 @@ pub struct SeparatedCamOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binning_effective_clamps_to_camera_capabilities() {
+        // Unsupported binning always falls back to 1x1
+        for bin in [Binning::Orig, Binning::Bin2, Binning::Bin4] {
+            assert_eq!(bin.effective(false, 4), Binning::Orig);
+        }
+        // Requested Orig never grows to the camera maximum
+        assert_eq!(Binning::Orig.effective(true, 4), Binning::Orig);
+        // Supported: largest of {1, 2, 4} <= min(requested, max)
+        assert_eq!(Binning::Bin2.effective(true, 1), Binning::Orig);
+        assert_eq!(Binning::Bin2.effective(true, 2), Binning::Bin2);
+        assert_eq!(Binning::Bin2.effective(true, 3), Binning::Bin2);
+        assert_eq!(Binning::Bin2.effective(true, 4), Binning::Bin2);
+        assert_eq!(Binning::Bin4.effective(true, 2), Binning::Bin2);
+        assert_eq!(Binning::Bin4.effective(true, 3), Binning::Bin2);
+        assert_eq!(Binning::Bin4.effective(true, 4), Binning::Bin4);
+        assert_eq!(Binning::Bin4.effective(true, 0), Binning::Orig);
+    }
 
     #[test]
     fn binning_active_id_round_trip() {

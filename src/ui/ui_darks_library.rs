@@ -4,7 +4,7 @@ use itertools::Itertools;
 use macros::FromBuilder;
 use serde::{Deserialize, Serialize};
 use crate::{
-    core::{commands::{Command, ModeStart}, engine::*, events::*, mode_darks_lib::*}, image::info::seconds_to_total_time_str, options::*, utils::io_utils::*
+    core::{cam_ctrl::{binning_capabilities, log_binning_fallback}, commands::{Command, ModeStart}, engine::*, events::*, mode_darks_lib::*}, image::info::seconds_to_total_time_str, options::*, utils::io_utils::*
 };
 
 use super::{gtk_utils::*, module::*, utils::ExclusiveCaller};
@@ -770,6 +770,19 @@ impl DarksLibraryUI {
                 DarkLibMode::MasterBias =>
                     snapshot.master_biases.create_program(&options.cam, &camera)?,
             };
+
+            // `create_program` already clamped (and deduped) the binnings, so
+            // warn here, once per start, not in the preview path
+            let mut requested = match mode {
+                DarkLibMode::DefectPixels => snapshot.defect_pixels.binning.get_binnings(),
+                DarkLibMode::MasterDark => snapshot.master_darks.binning.get_binnings(),
+                DarkLibMode::MasterBias => snapshot.master_biases.binning.get_binnings(),
+            };
+            if requested.is_empty() { requested.push(options.cam.frame.binning); }
+            let (supported, max_bin) = binning_capabilities(&camera)?;
+            for requested_bin in requested {
+                log_binning_fallback(requested_bin, requested_bin.effective(supported, max_bin));
+            }
             drop(snapshot);
             drop(options);
 
