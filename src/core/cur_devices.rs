@@ -220,8 +220,10 @@ impl CurDevices {
     fn change_camera_impl(self: &Arc<Self>, new_camera_id: &str, force: bool) {
         let mut options = self.options.write().unwrap();
         let prev_camera_id = options.cam.device_id.clone();
+        // Same id is a no-op only if a live handle is cached: DeviceDisconnected clears data, not options
+        let handle_present = self.data.lock().unwrap().camera.is_some();
         {
-            if !force && prev_camera_id == new_camera_id { return; }
+            if !force && prev_camera_id == new_camera_id && handle_present { return; }
             let options = &mut *options; // To pacify borrow checker
 
             // Store previous camera options
@@ -329,7 +331,9 @@ impl CurDevices {
 
     fn change_telescope_impl(&self, new_telescope_id: &str, force: bool) {
         let mut options = self.options.write().unwrap();
-        if !force && options.mount.device == new_telescope_id { return; }
+        // Same id is a no-op only if a live handle is cached: DeviceDisconnected clears data, not options
+        let handle_present = self.data.lock().unwrap().telescope.is_some();
+        if !force && options.mount.device == new_telescope_id && handle_present { return; }
         options.mount.device = new_telescope_id.to_string();
         drop(options);
 
@@ -377,7 +381,9 @@ impl CurDevices {
 
     fn change_focuser_impl(&self, new_focuser_id: &str, force: bool) {
         let mut options = self.options.write().unwrap();
-        if !force && options.focuser.device == new_focuser_id { return; }
+        // Same id is a no-op only if a live handle is cached: DeviceDisconnected clears data, not options
+        let handle_present = self.data.lock().unwrap().focuser.is_some();
+        if !force && options.focuser.device == new_focuser_id && handle_present { return; }
         options.focuser.device = new_focuser_id.to_string();
         drop(options);
 
@@ -425,7 +431,9 @@ impl CurDevices {
 
     fn change_filter_wheel_impl(&self, new_filter_wheel_id: &str, force: bool) {
         let mut options = self.options.write().unwrap();
-        if !force && options.filter_wheel.device == new_filter_wheel_id { return; }
+        // Same id is a no-op only if a live handle is cached: DeviceDisconnected clears data, not options
+        let handle_present = self.data.lock().unwrap().filter_wheel.is_some();
+        if !force && options.filter_wheel.device == new_filter_wheel_id && handle_present { return; }
         options.filter_wheel.device = new_filter_wheel_id.to_string();
         drop(options);
 
