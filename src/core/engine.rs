@@ -1204,6 +1204,61 @@ mod tests {
     }
 
     #[test]
+    fn exec_command_saving_raw_frames_master_without_finite_count_sends_error() {
+        let engine = Engine::new();
+        {
+            let mut opts = engine.options.write().unwrap();
+            opts.cam.frame.frame_type = crate::hal::FrameType::Darks;
+            opts.raw_frames.create_master = true;
+            opts.raw_frames.use_cnt = false;
+        }
+        let err_msg = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let err_msg2 = std::sync::Arc::clone(&err_msg);
+        let _id = engine.events.connect(move |event| {
+            if let Event::Error(msg) = event {
+                *err_msg2.lock().unwrap() = msg.clone();
+            }
+        });
+
+        engine.exec_command(Command::StartMode(ModeStart::SavingRawFrames));
+        assert!(wait_until(|| !err_msg.lock().unwrap().is_empty()));
+        assert!(
+            err_msg.lock().unwrap().contains("finite frame count"),
+            "unexpected error: {}",
+            err_msg.lock().unwrap()
+        );
+        assert_eq!(engine.modes().active.kind(), ModeKind::Waiting);
+    }
+
+    #[test]
+    fn exec_command_saving_raw_frames_master_zero_frame_count_sends_error() {
+        let engine = Engine::new();
+        {
+            let mut opts = engine.options.write().unwrap();
+            opts.cam.frame.frame_type = crate::hal::FrameType::Darks;
+            opts.raw_frames.create_master = true;
+            opts.raw_frames.use_cnt = true;
+            opts.raw_frames.frame_cnt = 0;
+        }
+        let err_msg = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let err_msg2 = std::sync::Arc::clone(&err_msg);
+        let _id = engine.events.connect(move |event| {
+            if let Event::Error(msg) = event {
+                *err_msg2.lock().unwrap() = msg.clone();
+            }
+        });
+
+        engine.exec_command(Command::StartMode(ModeStart::SavingRawFrames));
+        assert!(wait_until(|| !err_msg.lock().unwrap().is_empty()));
+        assert!(
+            err_msg.lock().unwrap().contains("finite frame count"),
+            "unexpected error: {}",
+            err_msg.lock().unwrap()
+        );
+        assert_eq!(engine.modes().active.kind(), ModeKind::Waiting);
+    }
+
+    #[test]
     fn exec_command_device_without_device_sends_error() {
         use crate::core::commands::{DeviceCommand, DeviceKind};
         for cmd in [

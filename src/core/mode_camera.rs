@@ -146,13 +146,25 @@ pub struct TakingPicturesMode {
 
 impl TakingPicturesMode {
     pub fn new(cam_mode: CameraMode, engine: &Engine) -> eyre::Result<Self> {
-        let camera = engine.cur_devices.camera_or_err()?;
-
         let opts = engine.options.read().unwrap();
+
+        // A master is written only on the last frame, which requires a finite count;
+        // fail fast instead of losing the accumulated stack on abort
+        if cam_mode == CameraMode::SavingRawFrames
+        && opts.cam.frame.frame_type != FrameType::Lights
+        && opts.raw_frames.create_master
+        && !opts.raw_frames.has_finite_count() {
+            eyre::bail!(
+                "Creating a master file requires a finite frame count: \
+                enable 'Number of frames' and set it to a value above zero"
+            );
+        }
+
+        let camera = engine.cur_devices.camera_or_err()?;
 
         let progress = match cam_mode {
             CameraMode::SavingRawFrames => {
-                if opts.raw_frames.use_cnt && opts.raw_frames.frame_cnt != 0 {
+                if opts.raw_frames.has_finite_count() {
                     Some(Progress { cur: 0, total: opts.raw_frames.frame_cnt })
                 } else {
                     None

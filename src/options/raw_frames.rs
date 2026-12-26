@@ -25,6 +25,10 @@ impl Default for RawFrameOptions {
 }
 
 impl RawFrameOptions {
+    pub fn has_finite_count(&self) -> bool {
+        self.use_cnt && self.frame_cnt != 0
+    }
+
     pub fn check(&mut self) -> eyre::Result<()> {
         if self.out_path.as_os_str().is_empty() {
             let mut out_path = dirs::home_dir().unwrap();

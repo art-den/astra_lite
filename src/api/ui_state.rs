@@ -380,7 +380,7 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
     let conv_gain_supported = camera.is_conversion_gain_supported().unwrap_or(false);
     let high_fullwell_supported = camera.is_high_fullwell_supported().unwrap_or(false);
 
-    let (cooler_active, frame_mode, quality_use_max_fwhm, quality_use_max_ovality, quality_check_ccd_temp) = {
+    let (cooler_active, frame_mode, quality_use_max_fwhm, quality_use_max_ovality, quality_check_ccd_temp, raw_has_finite_count) = {
         let options = engine.options.read().unwrap();
         (
             options.cam.ctrl.enable_cooler,
@@ -388,6 +388,7 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
             options.quality.use_max_fwhm,
             options.quality.use_max_ovality,
             options.quality.check_ccd_temp,
+            options.raw_frames.has_finite_count(),
         )
     };
 
@@ -508,7 +509,7 @@ pub fn camera_panel_state(engine: &Engine) -> CameraPanelState {
         raw: CamRawState {
             grid_sensitive:            cam_active,
             btn_start_label:           save_raw_btn_cap.to_string(),
-            chb_save_master_sensitive: can_change_cal_ops && (frame_mode_is_flat || frame_mode_is_dark) && !saving_frames,
+            chb_save_master_sensitive: can_change_cal_ops && (frame_mode_is_flat || frame_mode_is_dark) && !saving_frames && raw_has_finite_count,
             chb_frames_cnt_sensitive:  !saving_frames && can_change_mode,
             spb_frames_cnt_sensitive:  !saving_frames && can_change_mode,
             total_raw_time_text,

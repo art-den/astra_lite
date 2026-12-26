@@ -752,11 +752,18 @@ impl CameraUi {
 
         self.widgets.raw.chb_frames_cnt.connect_active_notify(
             clone!(@weak self as self_ => move |chb| {
-                let patch = OptionPatch::RawFrames(RawFrameOptionPatch {
-                    use_cnt: Some(chb.is_active()),
-                    ..Default::default()
+                self_.excl.exec(|| {
+                    if !chb.is_active() {
+                        // Inside excl: suppress the nested handler, one patch carries both fields
+                        self_.widgets.raw.chb_save_master.set_active(false);
+                    }
+                    let patch = OptionPatch::RawFrames(RawFrameOptionPatch {
+                        use_cnt: Some(chb.is_active()),
+                        create_master: if chb.is_active() { None } else { Some(false) },
+                        ..Default::default()
+                    });
+                    self_.engine.exec_command(Command::ChangeOptions(patch));
                 });
-                self_.engine.exec_command(Command::ChangeOptions(patch));
             })
         );
 
@@ -772,11 +779,13 @@ impl CameraUi {
 
         self.widgets.raw.chb_save_master.connect_active_notify(
             clone!(@weak self as self_ => move |chb| {
-                let patch = OptionPatch::RawFrames(RawFrameOptionPatch {
-                    create_master: Some(chb.is_active()),
-                    ..Default::default()
+                self_.excl.exec(|| {
+                    let patch = OptionPatch::RawFrames(RawFrameOptionPatch {
+                        create_master: Some(chb.is_active()),
+                        ..Default::default()
+                    });
+                    self_.engine.exec_command(Command::ChangeOptions(patch));
                 });
-                self_.engine.exec_command(Command::ChangeOptions(patch));
             })
         );
 
@@ -1012,11 +1021,13 @@ impl CameraUi {
     }
 
     fn show_raw_options(&self, options: &Options) {
-        let raw = &self.widgets.raw;
-        raw.chb_frames_cnt.set_active(options.raw_frames.use_cnt);
-        raw.spb_frames_cnt.set_value(options.raw_frames.frame_cnt as f64);
-        raw.fcb_path.set_filename(&options.raw_frames.out_path);
-        raw.chb_save_master.set_active(options.raw_frames.create_master);
+        self.excl.exec(|| {
+            let raw = &self.widgets.raw;
+            raw.chb_frames_cnt.set_active(options.raw_frames.use_cnt);
+            raw.spb_frames_cnt.set_value(options.raw_frames.frame_cnt as f64);
+            raw.fcb_path.set_filename(&options.raw_frames.out_path);
+            raw.chb_save_master.set_active(options.raw_frames.create_master);
+        });
     }
 
     fn show_live_stacking_options(&self, options: &Options) {
