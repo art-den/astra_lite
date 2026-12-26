@@ -88,15 +88,18 @@ fn validate_fits_frame(
         info.frame_type
     );
 
-    // Pixel data must not be all zeros
+    // Pixel data must not be empty. Lights and flats must also contain signal;
+    // simulator darks/biases are legitimately all zero.
     let data = raw.as_slice();
     assert!(!data.is_empty(), "file '{}': pixel data is empty", file_path.display());
-    let mean: f64 = data.iter().map(|&v| v as f64).sum::<f64>() / data.len() as f64;
-    assert!(mean > 0.0,
-        "file '{}': all pixels are zero (mean = {})",
-        file_path.display(),
-        mean
-    );
+    if matches!(expected_frame_type, FrameType::Lights | FrameType::Flats) {
+        let mean: f64 = data.iter().map(|&v| v as f64).sum::<f64>() / data.len() as f64;
+        assert!(mean > 0.0,
+            "file '{}': all pixels are zero (mean = {})",
+            file_path.display(),
+            mean
+        );
+    }
 }
 
 /// Runs a multi-frame capture in SavingRawFrames mode (5 frames × 1 s exposure).
