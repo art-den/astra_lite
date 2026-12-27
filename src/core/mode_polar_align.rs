@@ -219,7 +219,6 @@ enum Step {
 
 #[derive(Serialize, Debug, Clone)]
 pub enum PolarAlignmentEvent {
-    Empty,
     Error{
         horiz: HorizCoord,
         total: f64,
@@ -590,9 +589,9 @@ impl PolarAlignMode {
         let Some((horiz, total)) = self.alignment.pole_error() else {
             eyre::bail!("Mount pole is not calculated!");
         };
-        let event = PolarAlignmentEvent::Error { horiz, total, step: self.step_cnt };
-        *self.pa_last_error.write().unwrap() = Some(event.clone());
-        self.subscribers.send(Event::PolarAlignment(event));
+        *self.pa_last_error.write().unwrap() = Some(PolarAlignmentEvent::Error {
+            horiz, total, step: self.step_cnt,
+        });
         Ok(())
     }
 
@@ -600,7 +599,6 @@ impl PolarAlignMode {
         if let Some(initial_crd) = self.initial_crd {
             self.abort()?;
             *self.pa_last_error.write().unwrap() = None;
-            self.subscribers.send(Event::PolarAlignment(PolarAlignmentEvent::Empty));
             self.goto_impl(initial_crd.ra, initial_crd.dec)?;
             self.alignment.clear();
             self.step = Step::GotoInitialPos;
@@ -680,7 +678,6 @@ impl Mode for PolarAlignMode {
         });
 
         *self.pa_last_error.write().unwrap() = None;
-        self.subscribers.send(Event::PolarAlignment(PolarAlignmentEvent::Empty));
 
         self.start_capture()?;
         self.state = PolarAlignState::Capture;

@@ -149,31 +149,22 @@ impl FrameOptionPatch {
     pub fn apply(&self, target: &mut FrameOptions, events: &mut Vec<Event>) -> bool {
         let mut changed = false;
         // The patch's `exposure` field routes into exp_main/exp_bias/exp_flat
-        // (see `FrameOptions::set_exposure`), so all four feed one event
-        let mut exposure_changed = false;
-        let mut frame_options_changed = false;
+        // (see `FrameOptions::set_exposure`)
         opt_field!(self, target, changed, auto_exp);
-        opt_field!(self, target, changed, exposure_changed, exp_main);
-        opt_field!(self, target, changed, exposure_changed, exp_bias);
-        opt_field!(self, target, changed, exposure_changed, exp_flat);
-        opt_field!(self, target, changed, frame_options_changed, gain);
-        opt_field!(self, target, changed, frame_options_changed, offset);
+        opt_field!(self, target, changed, exp_main);
+        opt_field!(self, target, changed, exp_bias);
+        opt_field!(self, target, changed, exp_flat);
+        opt_field!(self, target, changed, gain);
+        opt_field!(self, target, changed, offset);
         if let Some(v) = self.exposure
         && target.exposure() != v {
             target.set_exposure(v);
             changed = true;
-            exposure_changed = true;
         }
 
         opt_field!(self, target, changed, events, frame_type, Event::CameraFrameTypeChanged);
-        opt_field!(self, target, changed, frame_options_changed, binning);
-        opt_field!(self, target, changed, frame_options_changed, crop);
-        if exposure_changed {
-            events.push(Event::CameraExposureChanged);
-        }
-        if frame_options_changed {
-            events.push(Event::CameraFrameOptionsChanged);
-        }
+        opt_field!(self, target, changed, binning);
+        opt_field!(self, target, changed, crop);
         changed
     }
 }
@@ -746,20 +737,29 @@ mod tests {
         let patch = OptionPatch::CamFrame(FrameOptionPatch { frame_type: Some(FrameType::Biases), ..Default::default() });
         assert!(matches!(apply_collect(&patch, &mut options)[..], [Event::CameraFrameTypeChanged]));
 
+        // Exposure and other frame option fields have no follow-up events
         let patch = OptionPatch::CamFrame(FrameOptionPatch { exp_main: Some(5.0), ..Default::default() });
-        assert!(matches!(apply_collect(&patch, &mut options)[..], [Event::CameraExposureChanged]));
+        assert!(apply_collect(&patch, &mut options).is_empty());
 
-        // The routed `exposure` field fires the same event
+        // The routed `exposure` field also produces no follow-up event
         let patch = OptionPatch::CamFrame(FrameOptionPatch { exposure: Some(7.5), ..Default::default() });
-        assert!(matches!(apply_collect(&patch, &mut options)[..], [Event::CameraExposureChanged]));
+        assert!(apply_collect(&patch, &mut options).is_empty());
 
-        // Several frame option fields in one patch -> one event
         let patch = OptionPatch::CamFrame(FrameOptionPatch {
             gain: Some(2.0),
             crop: Some(Crop::P50),
             ..Default::default()
         });
-        assert!(matches!(apply_collect(&patch, &mut options)[..], [Event::CameraFrameOptionsChanged]));
+        assert!(apply_collect(&patch, &mut options).is_empty());
+
+        let patch = OptionPatch::CamFrame(FrameOptionPatch {
+            exp_bias: Some(0.002),
+            exp_flat: Some(1.5),
+            offset:   Some(10),
+            binning:  Some(Binning::Bin2),
+            ..Default::default()
+        });
+        assert!(apply_collect(&patch, &mut options).is_empty());
 
         let patch = OptionPatch::CamLiveView(true);
         assert!(matches!(apply_collect(&patch, &mut options)[..], [Event::CameraLiveViewChanged]));

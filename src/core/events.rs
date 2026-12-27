@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 use crate::{guiding::external_guider::ExtGuiderEvent, plate_solve::PlateSolverEvent};
-use super::{engine::ModeKind, frame_processing::*, mode_focusing::*, mode_polar_align::PolarAlignmentEvent};
+use super::{engine::ModeKind, frame_processing::*, mode_focusing::*};
 
 #[derive(Clone)]
 pub struct Progress {
@@ -32,7 +32,6 @@ pub enum Event {
     FrameProcessing(FrameProcessNotification),
     Focusing(FocuserEvent),
     PlateSolve(PlateSolverEvent),
-    PolarAlignment(PolarAlignmentEvent),
     OverlayMessage {
         pos:  OverlayMessagePos,
         text: Arc<String>,
@@ -49,8 +48,6 @@ pub enum Event {
     CameraFanOptionsChanged,
     CameraHeaterOptionsChanged,
     CameraFrameTypeChanged,
-    CameraExposureChanged,
-    CameraFrameOptionsChanged,
     CameraLiveViewChanged,
     PreviewOptionsChanged,
     NeedRefreshOptionsView,
